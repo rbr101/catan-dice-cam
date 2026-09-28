@@ -53,3 +53,7 @@ extern String apiEndpoint;
 // "Read dice" web button and the automatic roll-detection watcher unless
 // overridden per-request via /read?samples=.
 extern uint8_t readSamples;
+
+// How often the roll-detection watcher checks the camera, in milliseconds
+// (e.g. 1000 = 1fps) - see rollWatchLoop() in main.cpp.
+extern uint16_t watchIntervalMs;

@@ -82,6 +82,8 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       <input type="number" id="ledInput" class="settings-input" min="0" max="255">
       <label>API endpoint (every reading is POSTed here)</label>
       <input type="text" id="apiEndpointInput" class="settings-input" placeholder="http://smartcatan.local/setDice?dice1=6&amp;dice2=2">
+      <label>Auto-detect check interval, ms (1000 = 1 fps; lower = faster but more camera load)</label>
+      <input type="number" id="watchIntervalInput" class="settings-input" min="100" max="10000">
       <br><br>
       <button id="applyTuningBtn">Apply</button>
       <span id="tuningStatus"></span>
@@ -240,6 +242,7 @@ const radiusInput = document.getElementById('radiusInput');
 const exposureInput = document.getElementById('exposureInput');
 const ledInput = document.getElementById('ledInput');
 const apiEndpointInput = document.getElementById('apiEndpointInput');
+const watchIntervalInput = document.getElementById('watchIntervalInput');
 const tuningStatus = document.getElementById('tuningStatus');
 
 function loadTuning() {
@@ -249,6 +252,7 @@ function loadTuning() {
     exposureInput.value = data.exposure;
     ledInput.value = data.ledBrightness;
     apiEndpointInput.value = data.apiEndpoint;
+    watchIntervalInput.value = data.watchIntervalMs;
   }).catch(() => { tuningStatus.textContent = 'Error loading current values.'; });
 }
 
@@ -264,7 +268,8 @@ document.getElementById('applyTuningBtn').addEventListener('click', () => {
     adaptiveRadius: radiusInput.value,
     exposure: exposureInput.value,
     ledBrightness: ledInput.value,
-    apiEndpoint: apiEndpointInput.value
+    apiEndpoint: apiEndpointInput.value,
+    watchIntervalMs: watchIntervalInput.value
   });
   tuningStatus.textContent = 'Applying...';
   fetch('/tuning?' + params.toString()).then(r => r.json()).then(data => {
@@ -273,6 +278,7 @@ document.getElementById('applyTuningBtn').addEventListener('click', () => {
     exposureInput.value = data.exposure;
     ledInput.value = data.ledBrightness;
     apiEndpointInput.value = data.apiEndpoint;
+    watchIntervalInput.value = data.watchIntervalMs;
     tuningStatus.textContent = 'Applied.';
   }).catch(() => { tuningStatus.textContent = 'Error applying.'; });
 });

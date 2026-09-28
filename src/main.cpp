@@ -72,9 +72,16 @@ String apiEndpoint = "http://smartcatan.local/setDice?dice1=6&dice2=2";
 // page refresh).
 uint8_t readSamples = 5;
 
+// How often the roll-detection watcher (rollWatchLoop() below) checks the
+// camera for motion, in milliseconds (e.g. 1000 = 1fps). This watcher runs
+// continuously and unconditionally in the background, so lower values
+// notice a roll sooner but add more chronic camera/WiFi radio load; higher
+// values are lighter but slower to react.
+uint16_t watchIntervalMs = 1000;
+
 // Persists adaptiveOffset/adaptiveRadius/exposure/ledBrightness/
-// apiEndpoint/readSamples across power cycles - the values above/in
-// DieReaderConfig (die_reader.cpp) and the compiled-in default in
+// apiEndpoint/readSamples/watchIntervalMs across power cycles - the values
+// above/in DieReaderConfig (die_reader.cpp) and the compiled-in default in
 // initCamera() below are just what a never-tuned board starts from;
 // whatever's actually been dialed in via the web UI's Tuning panel (or the
 // 'a'/'d'/'e'/'l' serial commands) overrides them on every boot after the
@@ -90,6 +97,7 @@ static void loadTuningConfig()
   uint8_t brightness = tuningPrefs.getUChar("ledBrightness", 255);
   apiEndpoint = tuningPrefs.getString("apiEndpoint", apiEndpoint);
   readSamples = tuningPrefs.getUChar("samples", readSamples);
+  watchIntervalMs = tuningPrefs.getUShort("watchMs", watchIntervalMs);
   tuningPrefs.end();
 
   sensor_t *sensor = esp_camera_sensor_get();
@@ -107,6 +115,7 @@ void saveTuningConfig()
   tuningPrefs.putInt("exposure", sensor ? sensor->status.aec_value : 15);
   tuningPrefs.putString("apiEndpoint", apiEndpoint);
   tuningPrefs.putUChar("ledBrightness", ledBrightness);
+  tuningPrefs.putUShort("watchMs", watchIntervalMs);
   tuningPrefs.putUChar("samples", readSamples);
   tuningPrefs.end();
 }
@@ -437,12 +446,6 @@ namespace RollWatch
   static uint32_t lastCheckMs = 0;
   static uint8_t stillStreak = 0;
 
-  // 1fps - this watcher runs continuously and unconditionally in the
-  // background (not just while a stream is open), so it's kept as light
-  // as possible: a roll only needs to be noticed within a second or so,
-  // not tracked smoothly, and pulling frames less often reduces the
-  // camera/WiFi radio's chronic background load.
-  const uint32_t CHECK_INTERVAL_MS = 1000;
   const uint8_t PIXEL_DELTA_THRESHOLD = 25; // per-pixel gray delta to count as "changed"
   const uint8_t REQUIRED_STILL_CHECKS = 2;  // consecutive quiet checks before trusting the dice have settled
 }
@@ -454,7 +457,7 @@ void rollWatchLoop()
     return;
 
   uint32_t now = millis();
-  if (now - lastCheckMs < CHECK_INTERVAL_MS)
+  if (now - lastCheckMs < watchIntervalMs)
     return;
   lastCheckMs = now;
 

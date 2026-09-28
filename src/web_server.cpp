@@ -169,6 +169,11 @@ static void handleTuning()
     readSamples = (uint8_t)constrain(server.arg("samples").toInt(), 1, 15);
     changed = true;
   }
+  if (server.hasArg("watchIntervalMs"))
+  {
+    watchIntervalMs = (uint16_t)constrain(server.arg("watchIntervalMs").toInt(), 100, 10000);
+    changed = true;
+  }
   if (changed)
     saveTuningConfig(); // persists to flash so it survives a power cycle
 
@@ -177,6 +182,7 @@ static void handleTuning()
   doc["adaptiveRadius"] = DieReaderConfig::adaptiveRadius;
   doc["ledBrightness"] = ledBrightness;
   doc["apiEndpoint"] = apiEndpoint;
+  doc["watchIntervalMs"] = watchIntervalMs;
   doc["samples"] = readSamples;
   sensor_t *sensor = esp_camera_sensor_get();
   doc["exposure"] = sensor ? sensor->status.aec_value : 0;
