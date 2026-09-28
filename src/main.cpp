@@ -1,0 +1,678 @@
+// Catan dice-eye: reads the pip count off a physical die using an
+// AI-Thinker ESP32-CAM (OV3660 or OV2640) pointed down into the roll box.
+//
+// This first pass focuses purely on the detection pipeline - capture,
+// threshold, count pips - and drives it from the Serial monitor so it can
+// be tuned against the real camera/lighting before wiring it into the
+// rest of the smart-catanv2 board (e.g. reporting the result over WiFi).
+//
+// Usage: open the serial monitor at 115200 baud, place a die under the
+// camera, and send 'r' (+ Enter) to trigger a read. Sends 't' to print
+// the current tuning constants, 'c' to print a compact ASCII-art view of
+// the last thresholded ROI (handy for checking the crop/threshold by eye
+// without pulling images off the board).
+
+#include <Arduino.h>
+#include "esp_camera.h"
+#include "camera_pins.h"
+#include "die_reader.h"
+#include "dice_capture.h"
+#include "wifi_manager.h"
+#include "web_server.h"
+#include <esp_heap_caps.h>
+#include <Preferences.h>
+#include <HTTPClient.h>
+
+static uint8_t *lastGrayFrame = nullptr; // ROI-local copy, kept for the 'c'/'g' debug dumps
+static uint16_t lastFrameW = 0, lastFrameH = 0;
+
+static uint8_t *lastFullFrame = nullptr; // whole-frame copy, for the 'f' command (checking ROI placement)
+static uint16_t lastFullW = 0, lastFullH = 0;
+
+// Flash LED driven via PWM rather than a plain digitalWrite, so its
+// brightness is tunable - at full brightness this close to a glossy white
+// die, it can overexpose/bloom out exactly the contrast the detection
+// pipeline depends on (see the 'l' serial command and the web Tuning
+// panel). Channel/timer chosen well away from LEDC_CHANNEL_0/TIMER_0,
+// which the camera driver itself uses for XCLK generation (see
+// initCamera() below).
+#define LED_PWM_CHANNEL 7
+#define LED_PWM_FREQ_HZ 5000
+#define LED_PWM_RESOLUTION_BITS 8
+
+uint8_t ledBrightness = 255;
+
+void setLedBrightness(uint8_t value)
+{
+  ledBrightness = value;
+  ledcWrite(LED_PWM_CHANNEL, ledBrightness);
+}
+
+// Where a completed reading gets reported to - e.g. smart-catanv2's
+// /setDice endpoint (see that project's README), which takes the roll
+// result and drives its own TFT dice display + LED board from it. The
+// literal "dice1="/"dice2=" values already in this string are what get
+// substituted with the actual reading before each request (see
+// replaceQueryParam()/postDiceResult() below), so any other query params
+// a user adds (e.g. an auth token) survive untouched.
+String apiEndpoint = "http://smartcatan.local/setDice?dice1=6&dice2=2";
+
+// Persists adaptiveOffset/adaptiveRadius/exposure/ledBrightness/apiEndpoint
+// across power cycles - the values above/in DieReaderConfig (die_reader.cpp)
+// and the compiled-in default in initCamera() below are just what a
+// never-tuned board starts from; whatever's actually been dialed in via
+// the web UI's Tuning panel (or the 'a'/'d'/'e'/'l' serial commands)
+// overrides them on every boot after the first save.
+static Preferences tuningPrefs;
+
+static void loadTuningConfig()
+{
+  tuningPrefs.begin("tuning", true); // read-only
+  DieReaderConfig::adaptiveOffset = tuningPrefs.getUChar("offset", DieReaderConfig::adaptiveOffset);
+  DieReaderConfig::adaptiveRadius = tuningPrefs.getUChar("radius", DieReaderConfig::adaptiveRadius);
+  int exposure = tuningPrefs.getInt("exposure", 15);
+  uint8_t brightness = tuningPrefs.getUChar("ledBrightness", 255);
+  apiEndpoint = tuningPrefs.getString("apiEndpoint", apiEndpoint);
+  tuningPrefs.end();
+
+  sensor_t *sensor = esp_camera_sensor_get();
+  if (sensor)
+    sensor->set_aec_value(sensor, exposure);
+  setLedBrightness(brightness);
+}
+
+void saveTuningConfig()
+{
+  sensor_t *sensor = esp_camera_sensor_get();
+  tuningPrefs.begin("tuning", false); // read-write
+  tuningPrefs.putUChar("offset", DieReaderConfig::adaptiveOffset);
+  tuningPrefs.putUChar("radius", DieReaderConfig::adaptiveRadius);
+  tuningPrefs.putInt("exposure", sensor ? sensor->status.aec_value : 15);
+  tuningPrefs.putString("apiEndpoint", apiEndpoint);
+  tuningPrefs.putUChar("ledBrightness", ledBrightness);
+  tuningPrefs.end();
+}
+
+static bool initCamera()
+{
+  camera_config_t config = {};
+  config.ledc_channel = LEDC_CHANNEL_0;
+  config.ledc_timer = LEDC_TIMER_0;
+  config.pin_d0 = Y2_GPIO_NUM;
+  config.pin_d1 = Y3_GPIO_NUM;
+  config.pin_d2 = Y4_GPIO_NUM;
+  config.pin_d3 = Y5_GPIO_NUM;
+  config.pin_d4 = Y6_GPIO_NUM;
+  config.pin_d5 = Y7_GPIO_NUM;
+  config.pin_d6 = Y8_GPIO_NUM;
+  config.pin_d7 = Y9_GPIO_NUM;
+  config.pin_xclk = XCLK_GPIO_NUM;
+  config.pin_pclk = PCLK_GPIO_NUM;
+  config.pin_vsync = VSYNC_GPIO_NUM;
+  config.pin_href = HREF_GPIO_NUM;
+  config.pin_sccb_sda = SIOD_GPIO_NUM;
+  config.pin_sccb_scl = SIOC_GPIO_NUM;
+  config.pin_pwdn = PWDN_GPIO_NUM;
+  config.pin_reset = RESET_GPIO_NUM;
+  config.xclk_freq_hz = 20000000;
+
+  // Grayscale, straight out of the sensor: no JPEG decode needed, and the
+  // die-reading pipeline works directly on these bytes.
+  config.pixel_format = PIXFORMAT_GRAYSCALE;
+  config.frame_size = FRAMESIZE_QVGA; // 320x240 - plenty of resolution for pip blobs
+  config.fb_location = CAMERA_FB_IN_PSRAM;
+  config.fb_count = 1;
+  config.grab_mode = CAMERA_GRAB_LATEST;
+
+  esp_err_t err = esp_camera_init(&config);
+  if (err != ESP_OK)
+  {
+    Serial.printf("Camera init failed: 0x%x\n", err);
+    return false;
+  }
+
+  sensor_t *sensor = esp_camera_sensor_get();
+  if (sensor)
+  {
+    // The first frames came back almost entirely saturated white (AEC/AGC
+    // apparently isn't compensating enough for this lighting/lens
+    // combination), so force fixed, low exposure/gain instead of relying
+    // on auto control - a fixed value also keeps frame-to-frame brightness
+    // consistent, which is what Otsu thresholding depends on.
+    sensor->set_gain_ctrl(sensor, 0);
+    sensor->set_exposure_ctrl(sensor, 0);
+    sensor->set_agc_gain(sensor, 0);   // 0-30, lowest gain
+    sensor->set_aec_value(sensor, 20); // 0-1200, start low; raise via 'e' command if too dark
+    sensor->set_brightness(sensor, 0);
+    sensor->set_contrast(sensor, 1);
+  }
+  return true;
+}
+
+static void printReading(const TwoDiceReading &r)
+{
+  Serial.printf("threshold=%u  blobsFound=%u  valid=%s", r.threshold, r.blobsFound, r.valid ? "yes" : "no");
+  if (r.die1.valid)
+    Serial.printf("  die1=%u", r.die1.pipCount);
+  else
+    Serial.printf("  die1=?(%u)", r.die1.pipCount);
+  if (r.die2.valid)
+    Serial.printf("  die2=%u", r.die2.pipCount);
+  else
+    Serial.printf("  die2=?(%u)", r.die2.pipCount);
+  Serial.println();
+  for (uint8_t i = 0; i < r.blobsFound && i < MAX_PIP_BLOBS; i++)
+  {
+    Serial.printf("  blob %u: x=%u y=%u area=%u\n", i, r.blobs[i].x, r.blobs[i].y, r.blobs[i].area);
+  }
+}
+
+TwoDiceReading captureAndRead()
+{
+  camera_fb_t *fb = esp_camera_fb_get();
+  if (!fb)
+  {
+    Serial.println("Capture failed");
+    TwoDiceReading empty = {};
+    return empty;
+  }
+
+  TwoDiceReading reading = readTwoDiceFromGrayscale(fb->buf, fb->width, fb->height, fb->width);
+
+  // Keep a copy of the whole frame too, so 'f' can show where the ROI
+  // rectangle actually falls in the camera's full field of view. On
+  // PSRAM, not the small internal heap - that's also shared with the
+  // WiFi/TCP stack, and these buffers (76KB+) are sizeable enough to
+  // starve it while a web client is connected.
+  if (lastFullFrame == nullptr || lastFullW != fb->width || lastFullH != fb->height)
+  {
+    heap_caps_free(lastFullFrame);
+    lastFullFrame = (uint8_t *)heap_caps_malloc((size_t)fb->width * fb->height, MALLOC_CAP_SPIRAM);
+    lastFullW = fb->width;
+    lastFullH = fb->height;
+  }
+  if (lastFullFrame)
+    memcpy(lastFullFrame, fb->buf, (size_t)fb->width * fb->height);
+
+  // Keep a copy of just the ROI so the 'c' command can render it without
+  // holding the camera driver's own framebuffer open.
+  using namespace DieReaderConfig;
+  if (lastGrayFrame == nullptr || lastFrameW != roiW || lastFrameH != roiH)
+  {
+    heap_caps_free(lastGrayFrame);
+    lastGrayFrame = (uint8_t *)heap_caps_malloc((size_t)roiW * roiH, MALLOC_CAP_SPIRAM);
+    lastFrameW = roiW;
+    lastFrameH = roiH;
+  }
+  if (lastGrayFrame)
+  {
+    for (uint16_t row = 0; row < roiH; row++)
+    {
+      memcpy(lastGrayFrame + (size_t)row * roiW,
+             fb->buf + (size_t)(roiY + row) * fb->width + roiX,
+             roiW);
+    }
+  }
+
+  esp_camera_fb_return(fb);
+  return reading;
+}
+
+// One round of `samples` captures, majority-voted. Broken out from
+// readDiceVoted() below so a non-unanimous result (e.g. 1/3 agreed) can
+// trigger a fresh round instead of being trusted as-is.
+static TwoDiceReading voteOnce(int samples)
+{
+  // The flash LED is left on permanently (see setup()) rather than toggled
+  // here - flipping it on/off per read meant the roll-watcher's motion
+  // frames (ambient light) and the actual pip-reading frames (LED light)
+  // never matched, and every read paid a settle delay for the sensor's
+  // fixed exposure to catch up with the sudden light change. Constant
+  // lighting is simpler and faster.
+
+  // Votes on the (die1,die2) pair as a unit, keyed as die1*10+die2 (both
+  // 1-6, so this fits comfortably in 0..66) - a sample where either die
+  // was misread won't match the majority pair, which is what we want:
+  // partial agreement on just one die isn't good enough to trust the read.
+  uint8_t votes[67] = {0};
+  TwoDiceReading lastValid = {};
+  bool anyValid = false;
+
+  for (int i = 0; i < samples; i++)
+  {
+    TwoDiceReading r = captureAndRead();
+    if (r.valid)
+    {
+      votes[r.die1.pipCount * 10 + r.die2.pipCount]++;
+      lastValid = r;
+      anyValid = true;
+    }
+    if (i < samples - 1)
+      delay(50); // small gap so each capture is a genuinely fresh frame, not the same one twice
+  }
+
+  if (!anyValid)
+  {
+    TwoDiceReading empty = {};
+    empty.samples = (uint8_t)samples;
+    return empty;
+  }
+
+  uint8_t bestKey = 0, bestVotes = 0;
+  for (uint8_t key = 11; key <= 66; key++)
+  {
+    if (votes[key] > bestVotes)
+    {
+      bestVotes = votes[key];
+      bestKey = key;
+    }
+  }
+
+  TwoDiceReading result = lastValid; // carries over threshold/blobs from the last sample, for debugging
+  result.valid = true;
+  result.die1.valid = true;
+  result.die1.pipCount = bestKey / 10;
+  result.die2.valid = true;
+  result.die2.pipCount = bestKey % 10;
+  result.samples = (uint8_t)samples;
+  result.agreeingSamples = bestVotes;
+  return result;
+}
+
+// A round that isn't unanimous (agreeingSamples < samples, e.g. "1/3
+// agreed") means at least one capture in that round disagreed with the
+// rest - not trustworthy enough to act on, so run another full round
+// instead of returning it. Capped rather than looping forever, so a
+// genuinely hard-to-read scene (bad angle, glare) still returns its best
+// attempt rather than hanging the caller indefinitely.
+TwoDiceReading readDiceVoted(int samples)
+{
+  const int MAX_ROUNDS = 5;
+  TwoDiceReading best = {};
+  bool anyValid = false;
+
+  for (int round = 0; round < MAX_ROUNDS; round++)
+  {
+    TwoDiceReading result = voteOnce(samples);
+    if (result.valid)
+    {
+      best = result;
+      anyValid = true;
+      if (result.agreeingSamples >= result.samples)
+        return result; // unanimous - trust it immediately, no need for another round
+    }
+  }
+
+  return anyValid ? best : TwoDiceReading{};
+}
+
+TwoDiceReading lastAutoReading = {};
+uint32_t autoReadingSeq = 0;
+bool rollWatchEnabled = true;
+
+// Replaces the value of a `key=` query parameter in a URL string with a
+// new integer, e.g. replaceQueryParam("...?dice1=6&dice2=2", "dice1", 4)
+// -> "...?dice1=4&dice2=2". Falls back to appending `key=value` if the
+// key isn't present yet, so a customized endpoint without dice1/dice2 in
+// it still gets them added rather than silently dropped.
+static String replaceQueryParam(const String &url, const char *key, int value)
+{
+  String keyEq = String(key) + "=";
+  int idx = url.indexOf(keyEq);
+  if (idx < 0)
+  {
+    String sep = url.indexOf('?') >= 0 ? "&" : "?";
+    return url + sep + keyEq + value;
+  }
+  int valueStart = idx + keyEq.length();
+  int valueEnd = valueStart;
+  while (valueEnd < (int)url.length() && isDigit(url[valueEnd]))
+    valueEnd++;
+  return url.substring(0, valueStart) + String(value) + url.substring(valueEnd);
+}
+
+// Reports a completed reading to apiEndpoint (see the web Tuning panel) -
+// e.g. smart-catanv2's /setDice endpoint, which drives its own TFT dice
+// display and LED board from these values. Blocking (a plain GET), but
+// capped with a short timeout so an unreachable endpoint can't stall the
+// board for long.
+static void postDiceResult(uint8_t die1, uint8_t die2)
+{
+  if (apiEndpoint.length() == 0)
+    return;
+
+  String url = replaceQueryParam(apiEndpoint, "dice1", die1);
+  url = replaceQueryParam(url, "dice2", die2);
+
+  HTTPClient http;
+  http.setTimeout(4000);
+  if (!http.begin(url))
+  {
+    Serial.println("[postDiceResult] failed to start request (bad URL?)");
+    return;
+  }
+  int code = http.GET();
+  Serial.printf("[postDiceResult] GET %s -> %d\n", url.c_str(), code);
+  http.end();
+}
+
+void publishReading(const TwoDiceReading &r)
+{
+  lastAutoReading = r;
+  autoReadingSeq++;
+  if (r.valid)
+    postDiceResult(r.die1.pipCount, r.die2.pipCount);
+}
+
+// Roll detection: watches consecutive ROI frames for a burst of change
+// (the dice being picked up/thrown) followed by several quiet checks in a
+// row (they've landed and stopped moving), then automatically runs the
+// same voted read a manual button press would. Deliberately a plain
+// frame-difference check rather than a second copy of the pip pipeline -
+// cheap enough to poll a couple of times a second without adding much to
+// the camera/WiFi contention the streaming code above already has to
+// manage.
+namespace RollWatch
+{
+  enum State { IDLE, MOTION };
+  static State state = IDLE;
+  static uint8_t *prevRoi = nullptr;
+  static uint16_t prevRoiW = 0, prevRoiH = 0;
+  static uint32_t lastCheckMs = 0;
+  static uint8_t stillStreak = 0;
+
+  // 4fps - matches the live-stream's own throttling (see handleStream() in
+  // web_server.cpp): pulling frames much faster than this, continuously,
+  // was what caused camera/WiFi VSYNC contention before, and this watcher
+  // now runs unconditionally in the background rather than only while a
+  // stream is open, so it gets the same conservative cap.
+  const uint32_t CHECK_INTERVAL_MS = 250;
+  const uint8_t PIXEL_DELTA_THRESHOLD = 25; // per-pixel gray delta to count as "changed"
+  const uint8_t REQUIRED_STILL_CHECKS = 2;  // consecutive quiet checks before trusting the dice have settled
+}
+
+void rollWatchLoop()
+{
+  using namespace RollWatch;
+  if (!rollWatchEnabled)
+    return;
+
+  uint32_t now = millis();
+  if (now - lastCheckMs < CHECK_INTERVAL_MS)
+    return;
+  lastCheckMs = now;
+
+  camera_fb_t *fb = esp_camera_fb_get();
+  if (!fb)
+    return;
+
+  using namespace DieReaderConfig;
+  uint16_t rw = roiW, rh = roiH;
+  if (roiX + rw > fb->width)
+    rw = fb->width - roiX;
+  if (roiY + rh > fb->height)
+    rh = fb->height - roiY;
+
+  if (prevRoi == nullptr || prevRoiW != rw || prevRoiH != rh)
+  {
+    heap_caps_free(prevRoi);
+    prevRoi = (uint8_t *)heap_caps_malloc((size_t)rw * rh, MALLOC_CAP_SPIRAM);
+    prevRoiW = rw;
+    prevRoiH = rh;
+    // First frame after (re)seeding the baseline - nothing to compare
+    // against yet, just capture it and wait for the next check.
+    if (prevRoi)
+      for (uint16_t row = 0; row < rh; row++)
+        memcpy(prevRoi + (size_t)row * rw, fb->buf + (size_t)(roiY + row) * fb->width + roiX, rw);
+    esp_camera_fb_return(fb);
+    return;
+  }
+
+  uint32_t changed = 0;
+  for (uint16_t row = 0; row < rh; row++)
+  {
+    const uint8_t *cur = fb->buf + (size_t)(roiY + row) * fb->width + roiX;
+    uint8_t *prev = prevRoi + (size_t)row * rw;
+    for (uint16_t col = 0; col < rw; col++)
+    {
+      int delta = (int)cur[col] - prev[col];
+      if (delta < 0)
+        delta = -delta;
+      if (delta > PIXEL_DELTA_THRESHOLD)
+        changed++;
+      prev[col] = cur[col]; // rolling baseline - compares each check to the previous one, not a fixed reference
+    }
+  }
+  esp_camera_fb_return(fb);
+
+  uint32_t totalPixels = (uint32_t)rw * rh;
+  bool motionNow = changed > totalPixels / 50; // >2% of the ROI changed between checks
+
+  if (motionNow)
+  {
+    state = MOTION;
+    stillStreak = 0;
+    return;
+  }
+
+  if (state != MOTION)
+    return; // quiet, but nothing was ever thrown - stay idle
+
+  stillStreak++;
+  if (stillStreak < REQUIRED_STILL_CHECKS)
+    return;
+
+  Serial.println("Roll detected settling - auto-reading dice...");
+  TwoDiceReading reading = readDiceVoted(3); // fewer samples than the manual default - the still-check already confirms the dice stopped moving, so speed matters more here than squeezing out the last bit of vote confidence
+  publishReading(reading);
+  printReading(reading);
+
+  state = IDLE;
+  stillStreak = 0;
+  // The voted read just cycled the flash LED and took several captures of
+  // its own - treat the frame right after it as a fresh baseline instead
+  // of diffing against the pre-read frame, so that light change doesn't
+  // immediately register as new motion and re-trigger.
+  heap_caps_free(prevRoi);
+  prevRoi = nullptr;
+}
+
+// Coarse ASCII-art dump of the last ROI (downsampled) so you can sanity
+// check the crop/threshold from just the serial monitor - '#' where the
+// pipeline saw a pip pixel, '.' otherwise. Runs the actual adaptive
+// foreground mask (see computeForegroundMask() in die_reader.cpp) on the
+// last captured ROI, so this matches exactly what the algorithm saw.
+static void printAsciiDebug()
+{
+  if (!lastGrayFrame)
+  {
+    Serial.println("No frame captured yet - send 'r' first");
+    return;
+  }
+  using namespace DieReaderConfig;
+  uint8_t *mask = (uint8_t *)heap_caps_malloc((size_t)lastFrameW * lastFrameH, MALLOC_CAP_SPIRAM);
+  if (!mask)
+  {
+    Serial.println("Out of memory building debug mask");
+    return;
+  }
+  computeForegroundMask(lastGrayFrame, lastFrameW, lastFrameH, mask);
+  Serial.printf("(adaptiveRadius=%u adaptiveOffset=%u)\n", adaptiveRadius, adaptiveOffset);
+  const int cols = 64, rows = 32;
+  for (int r = 0; r < rows; r++)
+  {
+    int srcY = r * lastFrameH / rows;
+    for (int c = 0; c < cols; c++)
+    {
+      int srcX = c * lastFrameW / cols;
+      Serial.print(mask[(size_t)srcY * lastFrameW + srcX] ? '#' : '.');
+    }
+    Serial.println();
+  }
+  heap_caps_free(mask);
+}
+
+// Raw-brightness ASCII dump (not thresholded) - a 10-level ramp from dark
+// to light, so you can tell "ROI is pointed at the wrong spot" apart from
+// "ROI is right but the threshold is off" at a glance.
+static void printGrayscaleDebug()
+{
+  if (!lastGrayFrame)
+  {
+    Serial.println("No frame captured yet - send 'r' first");
+    return;
+  }
+  static const char ramp[] = " .:-=+*#%@";
+  const int rampLen = sizeof(ramp) - 1;
+  const int cols = 64, rows = 32;
+  for (int r = 0; r < rows; r++)
+  {
+    int srcY = r * lastFrameH / rows;
+    for (int c = 0; c < cols; c++)
+    {
+      int srcX = c * lastFrameW / cols;
+      uint8_t v = lastGrayFrame[(size_t)srcY * lastFrameW + srcX];
+      Serial.print(ramp[v * rampLen / 256]);
+    }
+    Serial.println();
+  }
+}
+
+// Whole-frame grayscale dump with the ROI rectangle overlaid as 'X', so
+// you can see at a glance whether the ROI is actually covering the die.
+static void printFullFrameDebug()
+{
+  if (!lastFullFrame)
+  {
+    Serial.println("No frame captured yet - send 'r' first");
+    return;
+  }
+  using namespace DieReaderConfig;
+  static const char ramp[] = " .:-=+*#%@";
+  const int rampLen = sizeof(ramp) - 1;
+  const int cols = 80, rows = 40;
+  for (int r = 0; r < rows; r++)
+  {
+    int srcY = r * lastFullH / rows;
+    for (int c = 0; c < cols; c++)
+    {
+      int srcX = c * lastFullW / cols;
+      bool onRoiEdge =
+          ((srcX == roiX || srcX == roiX + roiW - 1) && srcY >= roiY && srcY < roiY + roiH) ||
+          ((srcY == roiY || srcY == roiY + roiH - 1) && srcX >= roiX && srcX < roiX + roiW);
+      if (onRoiEdge)
+      {
+        Serial.print('X');
+        continue;
+      }
+      uint8_t v = lastFullFrame[(size_t)srcY * lastFullW + srcX];
+      Serial.print(ramp[v * rampLen / 256]);
+    }
+    Serial.println();
+  }
+  Serial.printf("(full frame %ux%u, ROI marked with X: x=%u y=%u w=%u h=%u)\n",
+                lastFullW, lastFullH, roiX, roiY, roiW, roiH);
+}
+
+void setup()
+{
+  Serial.begin(115200);
+  delay(200);
+  Serial.println("\nCatan dice-eye starting...");
+
+  if (!initCamera())
+  {
+    Serial.println("Halting - fix the camera and reset the board.");
+    while (true)
+      delay(1000);
+  }
+
+  // Left on permanently rather than flashed per-read: consistent lighting
+  // means the roll-watcher's motion frames and the actual pip-reading
+  // frames always match, and reads no longer need a settle delay for the
+  // sensor to catch up with a sudden light change. Brightness (not just
+  // on/off) is set below by loadTuningConfig().
+  ledcSetup(LED_PWM_CHANNEL, LED_PWM_FREQ_HZ, LED_PWM_RESOLUTION_BITS);
+  ledcAttachPin(FLASH_LED_GPIO_NUM, LED_PWM_CHANNEL);
+
+  loadTuningConfig(); // overrides the compiled-in defaults with whatever was last saved from the web UI/serial commands
+
+  Serial.println("Camera ready. Commands: 'r' = read dice, 't' = show tuning, 'c' = thresholded ROI view, 'g' = raw grayscale ROI view, 'f' = full frame with ROI outlined, 'eNNN' = set exposure (0-1200, e.g. 'e50'), 'aNNN' = set adaptive threshold offset (e.g. 'a15'), 'dNNN' = set adaptive radius, 'lNNN' = set LED brightness (0-255).");
+
+  wifiManagerSetup();
+  webServerSetup();
+  Serial.println("Web UI ready - open http://<ip-or-catan-dice-eye.local>/ (or join the 'catan-dice-eye' AP if not yet connected to WiFi).");
+}
+
+void loop()
+{
+  wifiManagerLoop();
+  webServerLoop();
+  rollWatchLoop();
+
+  if (Serial.available())
+  {
+    char c = Serial.read();
+    if (c == 'r')
+    {
+      TwoDiceReading reading = captureAndRead();
+      printReading(reading);
+    }
+    else if (c == 't')
+    {
+      using namespace DieReaderConfig;
+      Serial.printf("roi: x=%u y=%u w=%u h=%u\n", roiX, roiY, roiW, roiH);
+      Serial.printf("pipsAreDark=%s  minBlobArea=%u  maxBlobArea=%u\n",
+                     pipsAreDark ? "true" : "false", minBlobArea, maxBlobArea);
+      Serial.printf("adaptiveRadius=%u  adaptiveOffset=%u (change offset with 'aNNN', e.g. 'a15')\n",
+                     adaptiveRadius, adaptiveOffset);
+      Serial.printf("ledBrightness=%u (change with 'lNNN', e.g. 'l180')\n", ledBrightness);
+    }
+    else if (c == 'c')
+    {
+      printAsciiDebug();
+    }
+    else if (c == 'g')
+    {
+      printGrayscaleDebug();
+    }
+    else if (c == 'f')
+    {
+      printFullFrameDebug();
+    }
+    else if (c == 'e')
+    {
+      int value = Serial.parseInt(); // reads the digits typed right after 'e'
+      sensor_t *sensor = esp_camera_sensor_get();
+      if (sensor)
+      {
+        sensor->set_aec_value(sensor, value);
+        saveTuningConfig();
+        Serial.printf("exposure set to %d\n", value);
+      }
+    }
+    else if (c == 'a')
+    {
+      int value = Serial.parseInt(); // reads the digits typed right after 'a'
+      DieReaderConfig::adaptiveOffset = (uint8_t)constrain(value, 0, 255);
+      saveTuningConfig();
+      Serial.printf("adaptiveOffset set to %u - lower catches fainter pips but risks noise, higher is stricter\n",
+                     DieReaderConfig::adaptiveOffset);
+    }
+    else if (c == 'd')
+    {
+      int value = Serial.parseInt(); // reads the digits typed right after 'd'
+      DieReaderConfig::adaptiveRadius = (uint8_t)constrain(value, 1, 255);
+      saveTuningConfig();
+      Serial.printf("adaptiveRadius set to %u - must stay smaller than a single die face or the local-mean window bleeds into the background\n",
+                     DieReaderConfig::adaptiveRadius);
+    }
+    else if (c == 'l')
+    {
+      int value = Serial.parseInt(); // reads the digits typed right after 'l'
+      setLedBrightness((uint8_t)constrain(value, 0, 255));
+      saveTuningConfig();
+      Serial.printf("ledBrightness set to %u\n", ledBrightness);
+    }
+  }
+}
