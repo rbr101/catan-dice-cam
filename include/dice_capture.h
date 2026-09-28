@@ -48,3 +48,8 @@ void setLedBrightness(uint8_t value);
 // "dice2=" values in this string are substituted with the actual reading
 // before each request.
 extern String apiEndpoint;
+
+// Default sample count for a voted read (1-15) - used by both the manual
+// "Read dice" web button and the automatic roll-detection watcher unless
+// overridden per-request via /read?samples=.
+extern uint8_t readSamples;

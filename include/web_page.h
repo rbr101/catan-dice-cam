@@ -142,6 +142,14 @@ readBtn.addEventListener('click', () => {
     .finally(() => { readBtn.disabled = false; });
 });
 
+// Samples is a persisted board setting (also used by automatic roll
+// detection, not just this button) - load it on page open, and save
+// immediately when changed rather than only on the next "Read dice" press.
+fetch('/tuning').then(r => r.json()).then(data => { samplesInput.value = data.samples; }).catch(() => {});
+samplesInput.addEventListener('change', () => {
+  fetch('/tuning?samples=' + samplesInput.value).catch(() => {});
+});
+
 autoToggle.addEventListener('change', () => {
   fetch('/autodetect?enabled=' + (autoToggle.checked ? 1 : 0)).catch(() => {});
 });

@@ -65,11 +65,15 @@ static void handleStream()
 
 static void handleRead()
 {
-  int samples = 5;
+  int samples = readSamples;
   if (server.hasArg("samples"))
   {
-    samples = server.arg("samples").toInt();
-    samples = constrain(samples, 1, 15); // keep it sane - each sample takes a few hundred ms
+    samples = constrain(server.arg("samples").toInt(), 1, 15); // keep it sane - each sample takes a few hundred ms
+    if (samples != readSamples)
+    {
+      readSamples = (uint8_t)samples;
+      saveTuningConfig(); // the web UI always passes its current Samples field value, so this is how it persists/survives a refresh
+    }
   }
 
   TwoDiceReading reading = readDiceVoted(samples);
@@ -160,6 +164,11 @@ static void handleTuning()
     apiEndpoint = server.arg("apiEndpoint");
     changed = true;
   }
+  if (server.hasArg("samples"))
+  {
+    readSamples = (uint8_t)constrain(server.arg("samples").toInt(), 1, 15);
+    changed = true;
+  }
   if (changed)
     saveTuningConfig(); // persists to flash so it survives a power cycle
 
@@ -168,6 +177,7 @@ static void handleTuning()
   doc["adaptiveRadius"] = DieReaderConfig::adaptiveRadius;
   doc["ledBrightness"] = ledBrightness;
   doc["apiEndpoint"] = apiEndpoint;
+  doc["samples"] = readSamples;
   sensor_t *sensor = esp_camera_sensor_get();
   doc["exposure"] = sensor ? sensor->status.aec_value : 0;
   String response;

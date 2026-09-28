@@ -36,8 +36,15 @@ static uint16_t lastFullW = 0, lastFullH = 0;
 // panel). Channel/timer chosen well away from LEDC_CHANNEL_0/TIMER_0,
 // which the camera driver itself uses for XCLK generation (see
 // initCamera() below).
+// Frequency needs to be well above the camera's row-readout rate, not
+// just above human flicker perception - at the original 5kHz (200us
+// period), the PWM period was comparable to a single row's readout time,
+// so different rows sampled different phases of the LED's on/off cycle
+// and showed up as static horizontal stripes across every frame whenever
+// the LED was below 100% brightness. 40kHz keeps the period short enough
+// that every row integrates over many full PWM cycles instead.
 #define LED_PWM_CHANNEL 7
-#define LED_PWM_FREQ_HZ 5000
+#define LED_PWM_FREQ_HZ 40000
 #define LED_PWM_RESOLUTION_BITS 8
 
 uint8_t ledBrightness = 255;
@@ -57,12 +64,21 @@ void setLedBrightness(uint8_t value)
 // a user adds (e.g. an auth token) survive untouched.
 String apiEndpoint = "http://smartcatan.local/setDice?dice1=6&dice2=2";
 
-// Persists adaptiveOffset/adaptiveRadius/exposure/ledBrightness/apiEndpoint
-// across power cycles - the values above/in DieReaderConfig (die_reader.cpp)
-// and the compiled-in default in initCamera() below are just what a
-// never-tuned board starts from; whatever's actually been dialed in via
-// the web UI's Tuning panel (or the 'a'/'d'/'e'/'l' serial commands)
-// overrides them on every boot after the first save.
+// Default sample count for a voted read - used both by the web UI's manual
+// "Read dice" button (when it doesn't override via /read?samples=) and by
+// the automatic roll-detection watcher (rollWatchLoop(), which used to
+// have its own separate hardcoded count - now unified with this one, so
+// "Samples" on the web page actually controls both paths and survives a
+// page refresh).
+uint8_t readSamples = 5;
+
+// Persists adaptiveOffset/adaptiveRadius/exposure/ledBrightness/
+// apiEndpoint/readSamples across power cycles - the values above/in
+// DieReaderConfig (die_reader.cpp) and the compiled-in default in
+// initCamera() below are just what a never-tuned board starts from;
+// whatever's actually been dialed in via the web UI's Tuning panel (or the
+// 'a'/'d'/'e'/'l' serial commands) overrides them on every boot after the
+// first save.
 static Preferences tuningPrefs;
 
 static void loadTuningConfig()
@@ -73,6 +89,7 @@ static void loadTuningConfig()
   int exposure = tuningPrefs.getInt("exposure", 15);
   uint8_t brightness = tuningPrefs.getUChar("ledBrightness", 255);
   apiEndpoint = tuningPrefs.getString("apiEndpoint", apiEndpoint);
+  readSamples = tuningPrefs.getUChar("samples", readSamples);
   tuningPrefs.end();
 
   sensor_t *sensor = esp_camera_sensor_get();
@@ -90,6 +107,7 @@ void saveTuningConfig()
   tuningPrefs.putInt("exposure", sensor ? sensor->status.aec_value : 15);
   tuningPrefs.putString("apiEndpoint", apiEndpoint);
   tuningPrefs.putUChar("ledBrightness", ledBrightness);
+  tuningPrefs.putUChar("samples", readSamples);
   tuningPrefs.end();
 }
 
@@ -114,7 +132,13 @@ static bool initCamera()
   config.pin_sccb_scl = SIOC_GPIO_NUM;
   config.pin_pwdn = PWDN_GPIO_NUM;
   config.pin_reset = RESET_GPIO_NUM;
-  config.xclk_freq_hz = 20000000;
+  // Lowered from the usual 20MHz - a well-known mitigation for horizontal
+  // stripe/noise artifacts on AI-Thinker ESP32-CAM boards, where the
+  // ribbon cable between the sensor and the board is often marginal at
+  // full speed. If stripes persist even at 10MHz, that points at the
+  // cable/connector itself (reseat it) or the power supply rather than
+  // anything fixable in software.
+  config.xclk_freq_hz = 10000000;
 
   // Grayscale, straight out of the sensor: no JPEG decode needed, and the
   // die-reading pipeline works directly on these bytes.
@@ -312,23 +336,56 @@ bool rollWatchEnabled = true;
 
 // Replaces the value of a `key=` query parameter in a URL string with a
 // new integer, e.g. replaceQueryParam("...?dice1=6&dice2=2", "dice1", 4)
-// -> "...?dice1=4&dice2=2". Falls back to appending `key=value` if the
-// key isn't present yet, so a customized endpoint without dice1/dice2 in
-// it still gets them added rather than silently dropped.
+// -> "...?dice1=4&dice2=2". Assumes `key=` is already present (callers
+// check that via buildDiceUrl() below before using this).
 static String replaceQueryParam(const String &url, const char *key, int value)
 {
   String keyEq = String(key) + "=";
   int idx = url.indexOf(keyEq);
-  if (idx < 0)
-  {
-    String sep = url.indexOf('?') >= 0 ? "&" : "?";
-    return url + sep + keyEq + value;
-  }
   int valueStart = idx + keyEq.length();
   int valueEnd = valueStart;
   while (valueEnd < (int)url.length() && isDigit(url[valueEnd]))
     valueEnd++;
   return url.substring(0, valueStart) + String(value) + url.substring(valueEnd);
+}
+
+// Builds the actual request URL from the configured apiEndpoint plus a
+// reading:
+//  - If the endpoint already has "dice1=" in it (e.g. the default example
+//    "http://smartcatan.local/setDice?dice1=6&dice2=2"), the values are
+//    substituted in place, leaving everything else (host, path, any other
+//    query params) untouched.
+//  - Otherwise, a bare host with no path at all (e.g. just
+//    "http://smartcatan.local") gets "/setDice" appended, matching
+//    smart-catanv2's endpoint - so the setting can be as short as the host
+//    and still resolve to a working request. A host that already has its
+//    own path (a custom endpoint) is left alone; only the query params get
+//    added.
+static String buildDiceUrl(const String &endpoint, uint8_t die1, uint8_t die2)
+{
+  String url = endpoint;
+
+  if (url.indexOf("dice1=") >= 0)
+  {
+    url = replaceQueryParam(url, "dice1", die1);
+    url = replaceQueryParam(url, "dice2", die2);
+    return url;
+  }
+
+  int schemeEnd = url.indexOf("://");
+  int pathStart = url.indexOf('/', schemeEnd >= 0 ? schemeEnd + 3 : 0);
+  bool hasPath = pathStart >= 0 && pathStart < (int)url.length() - 1;
+
+  if (!hasPath)
+  {
+    if (pathStart >= 0) // bare trailing slash, e.g. "http://smartcatan.local/"
+      url.remove(url.length() - 1);
+    url += "/setDice";
+  }
+
+  String sep = url.indexOf('?') >= 0 ? "&" : "?";
+  url += sep + "dice1=" + String(die1) + "&dice2=" + String(die2);
+  return url;
 }
 
 // Reports a completed reading to apiEndpoint (see the web Tuning panel) -
@@ -341,8 +398,7 @@ static void postDiceResult(uint8_t die1, uint8_t die2)
   if (apiEndpoint.length() == 0)
     return;
 
-  String url = replaceQueryParam(apiEndpoint, "dice1", die1);
-  url = replaceQueryParam(url, "dice2", die2);
+  String url = buildDiceUrl(apiEndpoint, die1, die2);
 
   HTTPClient http;
   http.setTimeout(4000);
@@ -381,12 +437,12 @@ namespace RollWatch
   static uint32_t lastCheckMs = 0;
   static uint8_t stillStreak = 0;
 
-  // 4fps - matches the live-stream's own throttling (see handleStream() in
-  // web_server.cpp): pulling frames much faster than this, continuously,
-  // was what caused camera/WiFi VSYNC contention before, and this watcher
-  // now runs unconditionally in the background rather than only while a
-  // stream is open, so it gets the same conservative cap.
-  const uint32_t CHECK_INTERVAL_MS = 250;
+  // 1fps - this watcher runs continuously and unconditionally in the
+  // background (not just while a stream is open), so it's kept as light
+  // as possible: a roll only needs to be noticed within a second or so,
+  // not tracked smoothly, and pulling frames less often reduces the
+  // camera/WiFi radio's chronic background load.
+  const uint32_t CHECK_INTERVAL_MS = 1000;
   const uint8_t PIXEL_DELTA_THRESHOLD = 25; // per-pixel gray delta to count as "changed"
   const uint8_t REQUIRED_STILL_CHECKS = 2;  // consecutive quiet checks before trusting the dice have settled
 }
@@ -463,7 +519,7 @@ void rollWatchLoop()
     return;
 
   Serial.println("Roll detected settling - auto-reading dice...");
-  TwoDiceReading reading = readDiceVoted(3); // fewer samples than the manual default - the still-check already confirms the dice stopped moving, so speed matters more here than squeezing out the last bit of vote confidence
+  TwoDiceReading reading = readDiceVoted(readSamples); // same sample count as a manual read, so "Samples" on the web page controls both consistently
   publishReading(reading);
   printReading(reading);
 
