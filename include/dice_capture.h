@@ -57,3 +57,19 @@ extern uint8_t readSamples;
 // How often the roll-detection watcher checks the camera, in milliseconds
 // (e.g. 1000 = 1fps) - see rollWatchLoop() in main.cpp.
 extern uint16_t watchIntervalMs;
+
+// Battery mode: deep-sleeps between rolls, waking on a touch button (see
+// BATTERY_WAKE_GPIO in main.cpp), instead of watching continuously - call
+// batteryModeLoop() once per loop() iteration; it's a no-op unless
+// batteryModeEnabled is set (e.g. via setBatteryModeEnabled(), which also
+// turns rollWatchEnabled on, since battery mode depends entirely on it to
+// catch a roll during its brief awake window).
+extern bool batteryModeEnabled;
+void setBatteryModeEnabled(bool enabled);
+void batteryModeLoop();
+
+// Resets battery mode's idle timer - call from any web handler that
+// indicates someone actually has the UI open right now (see web_server.cpp),
+// so the board won't fall asleep out from under an open page/mid-interaction.
+// Harmless no-op when battery mode is off.
+void noteWebActivity();

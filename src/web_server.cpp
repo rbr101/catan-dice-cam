@@ -18,6 +18,7 @@ static WebServer streamServer(81);
 
 static void handleIndex()
 {
+  noteWebActivity();
   server.send_P(200, "text/html", INDEX_HTML);
 }
 
@@ -102,6 +103,7 @@ static void handleRead()
 // state.
 static void handleLatest()
 {
+  noteWebActivity(); // polled continuously while a page is open - the signal battery mode uses to know someone's still there
   JsonDocument doc;
   doc["seq"] = autoReadingSeq;
   doc["valid"] = lastAutoReading.valid;
@@ -136,6 +138,7 @@ static void handleAutoDetect()
 // args just reports the current values.
 static void handleTuning()
 {
+  noteWebActivity();
   bool changed = false;
   if (server.hasArg("adaptiveOffset"))
   {
@@ -174,6 +177,11 @@ static void handleTuning()
     watchIntervalMs = (uint16_t)constrain(server.arg("watchIntervalMs").toInt(), 100, 10000);
     changed = true;
   }
+  if (server.hasArg("batteryMode"))
+  {
+    setBatteryModeEnabled(server.arg("batteryMode").toInt() != 0);
+    changed = true;
+  }
   if (changed)
     saveTuningConfig(); // persists to flash so it survives a power cycle
 
@@ -182,6 +190,7 @@ static void handleTuning()
   doc["adaptiveRadius"] = DieReaderConfig::adaptiveRadius;
   doc["ledBrightness"] = ledBrightness;
   doc["apiEndpoint"] = apiEndpoint;
+  doc["batteryMode"] = batteryModeEnabled;
   doc["watchIntervalMs"] = watchIntervalMs;
   doc["samples"] = readSamples;
   sensor_t *sensor = esp_camera_sensor_get();

@@ -22,6 +22,13 @@
 #include <esp_heap_caps.h>
 #include <Preferences.h>
 #include <HTTPClient.h>
+#include <esp_sleep.h>
+
+// Capacitive touch button (a plain digital-output module, e.g. TTP223 -
+// not the ESP32's native touch-sensing peripheral), used only as the deep
+// sleep wake source in Battery mode (see BatteryMode below). Must be an
+// RTC-capable GPIO for esp_sleep_enable_ext0_wakeup() to work on it.
+#define BATTERY_WAKE_GPIO 14
 
 static uint8_t *lastGrayFrame = nullptr; // ROI-local copy, kept for the 'c'/'g' debug dumps
 static uint16_t lastFrameW = 0, lastFrameH = 0;
@@ -79,13 +86,27 @@ uint8_t readSamples = 5;
 // values are lighter but slower to react.
 uint16_t watchIntervalMs = 1000;
 
+// Battery mode: instead of staying awake and watching continuously, the
+// board watches for a roll like normal but then deep-sleeps as soon as one
+// is detected and reported (or after BatteryMode::IDLE_TIMEOUT_MS with no
+// roll), waking again only when the touch button on BATTERY_WAKE_GPIO is
+// pressed - see batteryModeLoop() below.
+bool batteryModeEnabled = false;
+
+void setBatteryModeEnabled(bool enabled)
+{
+  batteryModeEnabled = enabled;
+  if (enabled)
+    rollWatchEnabled = true; // battery mode relies entirely on the roll watcher to catch a roll during its brief awake window
+}
+
 // Persists adaptiveOffset/adaptiveRadius/exposure/ledBrightness/
-// apiEndpoint/readSamples/watchIntervalMs across power cycles - the values
-// above/in DieReaderConfig (die_reader.cpp) and the compiled-in default in
-// initCamera() below are just what a never-tuned board starts from;
-// whatever's actually been dialed in via the web UI's Tuning panel (or the
-// 'a'/'d'/'e'/'l' serial commands) overrides them on every boot after the
-// first save.
+// apiEndpoint/readSamples/watchIntervalMs/batteryModeEnabled across power
+// cycles - the values above/in DieReaderConfig (die_reader.cpp) and the
+// compiled-in default in initCamera() below are just what a never-tuned
+// board starts from; whatever's actually been dialed in via the web UI's
+// Tuning panel (or the 'a'/'d'/'e'/'l' serial commands) overrides them on
+// every boot after the first save.
 static Preferences tuningPrefs;
 
 static void loadTuningConfig()
@@ -98,6 +119,7 @@ static void loadTuningConfig()
   apiEndpoint = tuningPrefs.getString("apiEndpoint", apiEndpoint);
   readSamples = tuningPrefs.getUChar("samples", readSamples);
   watchIntervalMs = tuningPrefs.getUShort("watchMs", watchIntervalMs);
+  batteryModeEnabled = tuningPrefs.getBool("batteryMode", batteryModeEnabled);
   tuningPrefs.end();
 
   sensor_t *sensor = esp_camera_sensor_get();
@@ -116,6 +138,7 @@ void saveTuningConfig()
   tuningPrefs.putString("apiEndpoint", apiEndpoint);
   tuningPrefs.putUChar("ledBrightness", ledBrightness);
   tuningPrefs.putUShort("watchMs", watchIntervalMs);
+  tuningPrefs.putBool("batteryMode", batteryModeEnabled);
   tuningPrefs.putUChar("samples", readSamples);
   tuningPrefs.end();
 }
@@ -536,6 +559,66 @@ void rollWatchLoop()
   prevRoi = nullptr;
 }
 
+// Battery mode: rather than watching continuously forever, go back to deep
+// sleep as soon as a roll has been detected and reported, or after
+// IDLE_TIMEOUT_MS of watching with no roll at all (an accidental button
+// press, or a die that never actually got thrown) - woken again only by
+// the touch button on BATTERY_WAKE_GPIO. WiFi/the web server/the roll
+// watcher all keep running completely normally in the meantime, so the
+// web UI (including turning battery mode back off) stays reachable for
+// as long as the board is awake.
+namespace BatteryMode
+{
+  static bool armed = false;         // true once we've recorded a baseline to compare autoReadingSeq against
+  static uint32_t lastActivityMs = 0; // bumped by any roll AND by noteWebActivity() below, so an open web page holds off sleep
+  static uint32_t baselineSeq = 0;
+  const uint32_t IDLE_TIMEOUT_MS = 60000; // give up and sleep after a minute with no roll AND no web activity
+}
+
+// Called from web_server.cpp whenever a request suggests someone actually
+// has the web UI open right now (polling /latest, or using the Tuning
+// panel) - resets battery mode's idle timer, so the board won't fall
+// asleep out from under someone mid-interaction (that would otherwise make
+// the page look broken: LED off, camera unreachable, and no way to react
+// until the touch button is pressed again).
+void noteWebActivity()
+{
+  BatteryMode::lastActivityMs = millis();
+}
+
+void batteryModeLoop()
+{
+  using namespace BatteryMode;
+  if (!batteryModeEnabled)
+  {
+    armed = false; // re-arm next time battery mode is turned on, using a fresh baseline
+    return;
+  }
+
+  if (!armed)
+  {
+    lastActivityMs = millis();
+    baselineSeq = autoReadingSeq;
+    armed = true;
+    return;
+  }
+
+  bool gotNewReading = (autoReadingSeq != baselineSeq) && lastAutoReading.valid;
+  bool idleTimedOut = (millis() - lastActivityMs) > IDLE_TIMEOUT_MS;
+  if (!gotNewReading && !idleTimedOut)
+    return;
+
+  Serial.println(gotNewReading
+                      ? "[battery mode] roll detected and reported - going to sleep"
+                      : "[battery mode] idle timeout - going to sleep");
+
+  setLedBrightness(0); // "de led weer doven" - RAM-only, doesn't touch the persisted brightness setting
+  delay(50);            // let the serial line/LED change actually flush before power-down
+
+  esp_sleep_enable_ext0_wakeup((gpio_num_t)BATTERY_WAKE_GPIO, 1); // wake when the touch button reads HIGH
+  esp_deep_sleep_start();                                        // never returns - next wake re-runs setup()
+}
+
 // Coarse ASCII-art dump of the last ROI (downsampled) so you can sanity
 // check the crop/threshold from just the serial monitor - '#' where the
 // pipeline saw a pip pixel, '.' otherwise. Runs the actual adaptive
@@ -668,6 +751,7 @@ void loop()
   wifiManagerLoop();
   webServerLoop();
   rollWatchLoop();
+  batteryModeLoop();
 
   if (Serial.available())
   {

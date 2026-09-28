@@ -47,6 +47,9 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
   <div class="row">
     <label><input type="checkbox" id="autoToggle" checked> Auto-detect rolls</label>
   </div>
+  <div class="row">
+    <label><input type="checkbox" id="batteryToggle"> Battery mode (sleep between rolls, wake on touch button)</label>
+  </div>
   <div id="readResult"></div>
 
   <div id="setupModal" class="modal">
@@ -123,6 +126,7 @@ const readBtn = document.getElementById('readBtn');
 const readResult = document.getElementById('readResult');
 const samplesInput = document.getElementById('samplesInput');
 const autoToggle = document.getElementById('autoToggle');
+const batteryToggle = document.getElementById('batteryToggle');
 
 function applyReading(data) {
   if (data.valid) {
@@ -144,16 +148,30 @@ readBtn.addEventListener('click', () => {
     .finally(() => { readBtn.disabled = false; });
 });
 
-// Samples is a persisted board setting (also used by automatic roll
-// detection, not just this button) - load it on page open, and save
-// immediately when changed rather than only on the next "Read dice" press.
-fetch('/tuning').then(r => r.json()).then(data => { samplesInput.value = data.samples; }).catch(() => {});
+// Samples and Battery mode are persisted board settings (also used by
+// automatic roll detection, not just this page) - load them on page open,
+// and save immediately when changed rather than only on the next "Read
+// dice" press.
+fetch('/tuning').then(r => r.json()).then(data => {
+  samplesInput.value = data.samples;
+  batteryToggle.checked = data.batteryMode;
+}).catch(() => {});
 samplesInput.addEventListener('change', () => {
   fetch('/tuning?samples=' + samplesInput.value).catch(() => {});
 });
 
 autoToggle.addEventListener('change', () => {
   fetch('/autodetect?enabled=' + (autoToggle.checked ? 1 : 0)).catch(() => {});
+});
+
+batteryToggle.addEventListener('change', () => {
+  // Turning battery mode on also turns auto-detect on server-side (it's
+  // what battery mode relies on to catch a roll during its brief awake
+  // window) - reflect that in the UI too. Turning battery mode off doesn't
+  // touch auto-detect at all, on either side.
+  fetch('/tuning?batteryMode=' + (batteryToggle.checked ? 1 : 0)).then(r => r.json()).then(data => {
+    if (batteryToggle.checked) autoToggle.checked = true;
+  }).catch(() => {});
 });
 
 // Picks up results from automatic roll detection (the board watches for a
