@@ -109,6 +109,7 @@ static void handleLatest()
   noteWebActivity(); // polled continuously while a page is open - the signal battery mode uses to know someone's still there
   JsonDocument doc;
   doc["seq"] = autoReadingSeq;
+  doc["batteryMode"] = batteryModeEnabled; // can also change with a double tap on the touch button
   doc["valid"] = lastAutoReading.valid;
   doc["die1Valid"] = lastAutoReading.die1.valid;
   doc["die1PipCount"] = lastAutoReading.die1.pipCount;
