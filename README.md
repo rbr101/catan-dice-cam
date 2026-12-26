@@ -268,8 +268,8 @@ parameters, not just smart-catanv2's.
    unthrottled live stream would) - once it sees a burst of change (the dice
    being thrown) followed by a couple of quiet checks in a row (they've
    settled), it automatically runs a voted read. If the dice still lie exactly
-   where they did at the last reported roll (a hand or shadow passed by),
-   it isn't reported again.
+   where they did at the last reported roll (a hand or shadow passed by, or
+   the board woke up in Battery mode), it isn't reported again.
 
 All of the pipeline's tunable parameters (adaptive offset/radius, blob area
 range, shape thresholds, exposure, LED brightness) are exposed through the

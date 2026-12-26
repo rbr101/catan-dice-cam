@@ -380,7 +380,18 @@ bool encodeLastFrame(uint8_t **jpg, size_t *len)
 
 TwoDiceReading lastAutoReading = {};
 uint32_t autoReadingSeq = 0;
-static TwoDiceReading lastValidReading = {}; // last one reported to apiEndpoint
+
+// The last roll reported to apiEndpoint, to recognize dice that are still
+// lying there. In RTC memory so it survives battery mode's deep sleep (not a
+// power cycle). A plain struct on purpose: a type with a constructor could
+// be re-initialized on every wake.
+struct ReportedRoll
+{
+  uint8_t die1, die2; // 0 = nothing reported yet
+  uint8_t blobCount;
+  DieBlob blobs[MAX_PIP_BLOBS];
+};
+RTC_DATA_ATTR static ReportedRoll reportedRoll;
 bool rollWatchEnabled = true;
 
 // Replaces the value of a `key=` query parameter in a URL string with a
@@ -467,7 +478,10 @@ void publishReading(const TwoDiceReading &r)
   autoReadingSeq++;
   if (!r.valid)
     return;
-  lastValidReading = r;
+  reportedRoll.die1 = r.die1.pipCount;
+  reportedRoll.die2 = r.die2.pipCount;
+  reportedRoll.blobCount = r.blobsFound;
+  memcpy(reportedRoll.blobs, r.blobs, sizeof(reportedRoll.blobs));
   postDiceResult(r.die1.pipCount, r.die2.pipCount);
 }
 
@@ -502,23 +516,24 @@ namespace RollWatch
     return changed > size / MOTION_ROI_DIVISOR;
   }
 
-  // Whether two readings show the same dice lying in the same place: a hand
-  // or shadow passing by triggers a re-read, but isn't a new roll. Compares
-  // pip positions, which unlike raw pixels don't change with the light.
-  static bool sameRoll(const TwoDiceReading &a, const TwoDiceReading &b)
+  // Whether these are the already reported dice, still lying in the same
+  // place: a hand or shadow passing by, or waking from deep sleep, triggers a
+  // read but isn't a new roll. Compares pip positions, which unlike raw
+  // pixels don't change with the light.
+  static bool alreadyReported(const TwoDiceReading &r)
   {
-    if (!a.valid || !b.valid || a.die1.pipCount != b.die1.pipCount || a.die2.pipCount != b.die2.pipCount)
+    if (!r.valid || r.die1.pipCount != reportedRoll.die1 || r.die2.pipCount != reportedRoll.die2)
       return false;
     const int MAX_SHIFT = 3; // pixels
     uint8_t matches = 0;
-    for (uint8_t i = 0; i < a.blobsFound; i++)
-      for (uint8_t j = 0; j < b.blobsFound; j++)
-        if (abs((int)a.blobs[i].x - b.blobs[j].x) <= MAX_SHIFT && abs((int)a.blobs[i].y - b.blobs[j].y) <= MAX_SHIFT)
+    for (uint8_t i = 0; i < r.blobsFound; i++)
+      for (uint8_t j = 0; j < reportedRoll.blobCount; j++)
+        if (abs((int)r.blobs[i].x - reportedRoll.blobs[j].x) <= MAX_SHIFT && abs((int)r.blobs[i].y - reportedRoll.blobs[j].y) <= MAX_SHIFT)
         {
           matches++;
           break;
         }
-    return matches >= a.die1.pipCount + a.die2.pipCount; // blobs can also include pips on the side of a die
+    return matches >= r.die1.pipCount + r.die2.pipCount; // blobs can also include pips on the side of a die
   }
 }
 
@@ -590,7 +605,7 @@ void rollWatchLoop()
   Serial.println("Roll detected settling - auto-reading dice...");
   TwoDiceReading reading = readDiceVoted(readSamples); // same sample count as a manual read, so "Samples" on the web page controls both consistently
   printReading(reading);
-  if (sameRoll(reading, lastValidReading))
+  if (alreadyReported(reading))
     Serial.println("Same dice in the same place - not reporting this roll again");
   else
     publishReading(reading);
