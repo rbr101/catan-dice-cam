@@ -49,6 +49,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
   </div>
   <div class="row">
     <label><input type="checkbox" id="batteryToggle"> Battery mode (sleep between rolls, wake on touch button)</label>
+    <span id="batteryStatus" style="font-size:12px;color:#a53a3a;"></span>
   </div>
   <div id="readResult"></div>
 
@@ -79,6 +80,10 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       <input type="number" id="offsetInput" class="settings-input" min="0" max="255">
       <label>Adaptive radius (must stay smaller than a single die face, px)</label>
       <input type="number" id="radiusInput" class="settings-input" min="1" max="255">
+      <label>Min pip area (px&sup2; - a candidate pip smaller than this is rejected as noise)</label>
+      <input type="number" id="minAreaInput" class="settings-input" min="1" max="10000">
+      <label>Max pip area (px&sup2; - a candidate pip larger than this is rejected)</label>
+      <input type="number" id="maxAreaInput" class="settings-input" min="1" max="10000">
       <label>Exposure (0-1200)</label>
       <input type="number" id="exposureInput" class="settings-input" min="0" max="1200">
       <label>LED brightness (0-255)</label>
@@ -89,6 +94,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       <input type="number" id="watchIntervalInput" class="settings-input" min="100" max="10000">
       <br><br>
       <button id="applyTuningBtn">Apply</button>
+      <button id="resetTuningBtn" style="background:#a53a3a">Reset to defaults</button>
       <span id="tuningStatus"></span>
       <br><br>
       <button id="closeTuningBtn" style="background:#888">Close</button>
@@ -164,14 +170,30 @@ autoToggle.addEventListener('change', () => {
   fetch('/autodetect?enabled=' + (autoToggle.checked ? 1 : 0)).catch(() => {});
 });
 
+const batteryStatus = document.getElementById('batteryStatus');
 batteryToggle.addEventListener('change', () => {
-  // Turning battery mode on also turns auto-detect on server-side (it's
-  // what battery mode relies on to catch a roll during its brief awake
-  // window) - reflect that in the UI too. Turning battery mode off doesn't
-  // touch auto-detect at all, on either side.
-  fetch('/tuning?batteryMode=' + (batteryToggle.checked ? 1 : 0)).then(r => r.json()).then(data => {
-    if (batteryToggle.checked) autoToggle.checked = true;
-  }).catch(() => {});
+  // The board can be asleep (or about to fall asleep) right when this
+  // fires, so the request can silently fail to reach it - verify the
+  // response actually confirms the requested state rather than assuming
+  // it worked just because the checkbox was clicked.
+  const requested = batteryToggle.checked;
+  batteryStatus.textContent = 'Saving...';
+  fetch('/tuning?batteryMode=' + (requested ? 1 : 0)).then(r => r.json()).then(data => {
+    if (data.batteryMode !== requested) {
+      batteryToggle.checked = data.batteryMode;
+      batteryStatus.textContent = "Didn't take effect - try again";
+      return;
+    }
+    // Turning battery mode on also turns auto-detect on server-side (it's
+    // what battery mode relies on to catch a roll during its brief awake
+    // window) - reflect that in the UI too. Turning battery mode off
+    // doesn't touch auto-detect at all, on either side.
+    if (requested) autoToggle.checked = true;
+    batteryStatus.textContent = '';
+  }).catch(() => {
+    batteryToggle.checked = !requested;
+    batteryStatus.textContent = "Board unreachable (asleep?) - press the touch button and try again";
+  });
 });
 
 // Picks up results from automatic roll detection (the board watches for a
@@ -257,21 +279,28 @@ window.addEventListener('click', (e) => { if (e.target == setupModal) setupModal
 const tuningModal = document.getElementById('tuningModal');
 const offsetInput = document.getElementById('offsetInput');
 const radiusInput = document.getElementById('radiusInput');
+const minAreaInput = document.getElementById('minAreaInput');
+const maxAreaInput = document.getElementById('maxAreaInput');
 const exposureInput = document.getElementById('exposureInput');
 const ledInput = document.getElementById('ledInput');
 const apiEndpointInput = document.getElementById('apiEndpointInput');
 const watchIntervalInput = document.getElementById('watchIntervalInput');
 const tuningStatus = document.getElementById('tuningStatus');
 
+function applyTuningValues(data) {
+  offsetInput.value = data.adaptiveOffset;
+  radiusInput.value = data.adaptiveRadius;
+  minAreaInput.value = data.minBlobArea;
+  maxAreaInput.value = data.maxBlobArea;
+  exposureInput.value = data.exposure;
+  ledInput.value = data.ledBrightness;
+  apiEndpointInput.value = data.apiEndpoint;
+  watchIntervalInput.value = data.watchIntervalMs;
+}
+
 function loadTuning() {
-  fetch('/tuning').then(r => r.json()).then(data => {
-    offsetInput.value = data.adaptiveOffset;
-    radiusInput.value = data.adaptiveRadius;
-    exposureInput.value = data.exposure;
-    ledInput.value = data.ledBrightness;
-    apiEndpointInput.value = data.apiEndpoint;
-    watchIntervalInput.value = data.watchIntervalMs;
-  }).catch(() => { tuningStatus.textContent = 'Error loading current values.'; });
+  fetch('/tuning').then(r => r.json()).then(applyTuningValues)
+    .catch(() => { tuningStatus.textContent = 'Error loading current values.'; });
 }
 
 document.getElementById('tuningBtn').addEventListener('click', () => {
@@ -284,6 +313,8 @@ document.getElementById('applyTuningBtn').addEventListener('click', () => {
   const params = new URLSearchParams({
     adaptiveOffset: offsetInput.value,
     adaptiveRadius: radiusInput.value,
+    minBlobArea: minAreaInput.value,
+    maxBlobArea: maxAreaInput.value,
     exposure: exposureInput.value,
     ledBrightness: ledInput.value,
     apiEndpoint: apiEndpointInput.value,
@@ -291,14 +322,17 @@ document.getElementById('applyTuningBtn').addEventListener('click', () => {
   });
   tuningStatus.textContent = 'Applying...';
   fetch('/tuning?' + params.toString()).then(r => r.json()).then(data => {
-    offsetInput.value = data.adaptiveOffset;
-    radiusInput.value = data.adaptiveRadius;
-    exposureInput.value = data.exposure;
-    ledInput.value = data.ledBrightness;
-    apiEndpointInput.value = data.apiEndpoint;
-    watchIntervalInput.value = data.watchIntervalMs;
+    applyTuningValues(data);
     tuningStatus.textContent = 'Applied.';
   }).catch(() => { tuningStatus.textContent = 'Error applying.'; });
+});
+document.getElementById('resetTuningBtn').addEventListener('click', () => {
+  if (!confirm('Reset all detection tuning to defaults? This also overwrites your saved values.')) return;
+  tuningStatus.textContent = 'Resetting...';
+  fetch('/tuning?reset=1').then(r => r.json()).then(data => {
+    applyTuningValues(data);
+    tuningStatus.textContent = 'Reset to defaults.';
+  }).catch(() => { tuningStatus.textContent = 'Error resetting.'; });
 });
 window.addEventListener('click', (e) => { if (e.target == tuningModal) tuningModal.style.display = 'none'; });
 </script>

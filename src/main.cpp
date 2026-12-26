@@ -114,8 +114,15 @@ static void loadTuningConfig()
   tuningPrefs.begin("tuning", true); // read-only
   DieReaderConfig::adaptiveOffset = tuningPrefs.getUChar("offset", DieReaderConfig::adaptiveOffset);
   DieReaderConfig::adaptiveRadius = tuningPrefs.getUChar("radius", DieReaderConfig::adaptiveRadius);
+  DieReaderConfig::minBlobArea = tuningPrefs.getUShort("minArea", DieReaderConfig::minBlobArea);
+  DieReaderConfig::maxBlobArea = tuningPrefs.getUShort("maxArea", DieReaderConfig::maxBlobArea);
   int exposure = tuningPrefs.getInt("exposure", 15);
-  uint8_t brightness = tuningPrefs.getUChar("ledBrightness", 255);
+  // Only records the brightness here - deliberately NOT applied yet (no
+  // ledcWrite) via setLedBrightness(). The LED turning on is the visible
+  // signal that the board is actually ready to detect, so it's held off
+  // until the very end of setup(), once WiFi/the web server are up too -
+  // see setLedBrightness(ledBrightness) there.
+  ledBrightness = tuningPrefs.getUChar("ledBrightness", ledBrightness);
   apiEndpoint = tuningPrefs.getString("apiEndpoint", apiEndpoint);
   readSamples = tuningPrefs.getUChar("samples", readSamples);
   watchIntervalMs = tuningPrefs.getUShort("watchMs", watchIntervalMs);
@@ -125,7 +132,6 @@ static void loadTuningConfig()
   sensor_t *sensor = esp_camera_sensor_get();
   if (sensor)
     sensor->set_aec_value(sensor, exposure);
-  setLedBrightness(brightness);
 }
 
 void saveTuningConfig()
@@ -134,6 +140,8 @@ void saveTuningConfig()
   tuningPrefs.begin("tuning", false); // read-write
   tuningPrefs.putUChar("offset", DieReaderConfig::adaptiveOffset);
   tuningPrefs.putUChar("radius", DieReaderConfig::adaptiveRadius);
+  tuningPrefs.putUShort("minArea", DieReaderConfig::minBlobArea);
+  tuningPrefs.putUShort("maxArea", DieReaderConfig::maxBlobArea);
   tuningPrefs.putInt("exposure", sensor ? sensor->status.aec_value : 15);
   tuningPrefs.putString("apiEndpoint", apiEndpoint);
   tuningPrefs.putUChar("ledBrightness", ledBrightness);
@@ -141,6 +149,30 @@ void saveTuningConfig()
   tuningPrefs.putBool("batteryMode", batteryModeEnabled);
   tuningPrefs.putUChar("samples", readSamples);
   tuningPrefs.end();
+}
+
+// Restores the detection-tuning fields shown in the web UI's Tuning panel
+// (adaptiveOffset/adaptiveRadius/minBlobArea/maxBlobArea/exposure/
+// ledBrightness/apiEndpoint/watchIntervalMs) to their compiled-in
+// defaults and persists that - called from handleTuning()'s
+// GET /tuning?reset=1 (web_server.cpp). Deliberately leaves Samples,
+// Battery mode and Auto-detect alone - those live on the main page with
+// their own controls, not in this panel. NOTE: these literals must stay
+// in sync with DieReaderConfig's initializers (die_reader.cpp) and this
+// file's own global initializers above.
+void resetTuningToDefaults()
+{
+  DieReaderConfig::adaptiveOffset = 30;
+  DieReaderConfig::adaptiveRadius = 4;
+  DieReaderConfig::minBlobArea = 15;
+  DieReaderConfig::maxBlobArea = 600;
+  sensor_t *sensor = esp_camera_sensor_get();
+  if (sensor)
+    sensor->set_aec_value(sensor, 15);
+  setLedBrightness(255);
+  apiEndpoint = "http://smartcatan.local/setDice?dice1=6&dice2=2";
+  watchIntervalMs = 1000;
+  saveTuningConfig();
 }
 
 static bool initCamera()
@@ -569,10 +601,12 @@ void rollWatchLoop()
 // as long as the board is awake.
 namespace BatteryMode
 {
-  static bool armed = false;         // true once we've recorded a baseline to compare autoReadingSeq against
-  static uint32_t lastActivityMs = 0; // bumped by any roll AND by noteWebActivity() below, so an open web page holds off sleep
+  static bool armed = false;          // true once we've recorded a baseline to compare autoReadingSeq against
+  static uint32_t awakeStartMs = 0;   // fixed at the start of this awake session, for the minimum-awake guarantee below
+  static uint32_t lastActivityMs = 0; // bumped by noteWebActivity() below, so an open web page holds off sleep
   static uint32_t baselineSeq = 0;
   const uint32_t IDLE_TIMEOUT_MS = 60000; // give up and sleep after a minute with no roll AND no web activity
+  const uint32_t MIN_AWAKE_MS = 15000;    // stay awake (LED on) at least this long after waking, even if a roll is read+reported sooner
 }
 
 // Called from web_server.cpp whenever a request suggests someone actually
@@ -597,11 +631,15 @@ void batteryModeLoop()
 
   if (!armed)
   {
-    lastActivityMs = millis();
+    awakeStartMs = millis();
+    lastActivityMs = awakeStartMs;
     baselineSeq = autoReadingSeq;
     armed = true;
     return;
   }
+
+  if (millis() - awakeStartMs < MIN_AWAKE_MS)
+    return; // always stay awake (LED on) at least this long, regardless of a roll or idle timeout
 
   bool gotNewReading = (autoReadingSeq != baselineSeq) && lastAutoReading.valid;
   bool idleTimedOut = (millis() - lastActivityMs) > IDLE_TIMEOUT_MS;
@@ -732,18 +770,24 @@ void setup()
   // Left on permanently rather than flashed per-read: consistent lighting
   // means the roll-watcher's motion frames and the actual pip-reading
   // frames always match, and reads no longer need a settle delay for the
-  // sensor to catch up with a sudden light change. Brightness (not just
-  // on/off) is set below by loadTuningConfig().
+  // sensor to catch up with a sudden light change. Actually switched on
+  // further below, once the board is fully ready.
   ledcSetup(LED_PWM_CHANNEL, LED_PWM_FREQ_HZ, LED_PWM_RESOLUTION_BITS);
   ledcAttachPin(FLASH_LED_GPIO_NUM, LED_PWM_CHANNEL);
 
   loadTuningConfig(); // overrides the compiled-in defaults with whatever was last saved from the web UI/serial commands
 
-  Serial.println("Camera ready. Commands: 'r' = read dice, 't' = show tuning, 'c' = thresholded ROI view, 'g' = raw grayscale ROI view, 'f' = full frame with ROI outlined, 'eNNN' = set exposure (0-1200, e.g. 'e50'), 'aNNN' = set adaptive threshold offset (e.g. 'a15'), 'dNNN' = set adaptive radius, 'lNNN' = set LED brightness (0-255).");
+  Serial.println("Camera ready. Commands: 'r' = read dice, 't' = show tuning, 'c' = thresholded ROI view, 'g' = raw grayscale ROI view, 'f' = full frame with ROI outlined, 'eNNN' = set exposure (0-1200, e.g. 'e50'), 'aNNN' = set adaptive threshold offset (e.g. 'a15'), 'dNNN' = set adaptive radius, 'lNNN' = set LED brightness (0-255), 'mNNN' = set min pip area (px), 'xNNN' = set max pip area (px).");
 
   wifiManagerSetup();
   webServerSetup();
   Serial.println("Web UI ready - open http://<ip-or-catan-dice-eye.local>/ (or join the 'catan-dice-eye' AP if not yet connected to WiFi).");
+
+  // Only now - camera, WiFi and the web server are all ready - turn the
+  // flash LED on. In Battery mode especially, turning it on any earlier
+  // would signal "ready to read" before the board actually is, right
+  // after waking on the touch button.
+  setLedBrightness(ledBrightness);
 }
 
 void loop()
@@ -765,7 +809,7 @@ void loop()
     {
       using namespace DieReaderConfig;
       Serial.printf("roi: x=%u y=%u w=%u h=%u\n", roiX, roiY, roiW, roiH);
-      Serial.printf("pipsAreDark=%s  minBlobArea=%u  maxBlobArea=%u\n",
+      Serial.printf("pipsAreDark=%s  minBlobArea=%u (change with 'mNNN')  maxBlobArea=%u (change with 'xNNN')\n",
                      pipsAreDark ? "true" : "false", minBlobArea, maxBlobArea);
       Serial.printf("adaptiveRadius=%u  adaptiveOffset=%u (change offset with 'aNNN', e.g. 'a15')\n",
                      adaptiveRadius, adaptiveOffset);
@@ -816,6 +860,22 @@ void loop()
       setLedBrightness((uint8_t)constrain(value, 0, 255));
       saveTuningConfig();
       Serial.printf("ledBrightness set to %u\n", ledBrightness);
+    }
+    else if (c == 'm')
+    {
+      int value = Serial.parseInt(); // reads the digits typed right after 'm'
+      DieReaderConfig::minBlobArea = (uint16_t)constrain(value, 1, 10000);
+      saveTuningConfig();
+      Serial.printf("minBlobArea set to %u - a candidate pip smaller than this (in pixels) is rejected as noise\n",
+                     DieReaderConfig::minBlobArea);
+    }
+    else if (c == 'x')
+    {
+      int value = Serial.parseInt(); // reads the digits typed right after 'x'
+      DieReaderConfig::maxBlobArea = (uint16_t)constrain(value, 1, 10000);
+      saveTuningConfig();
+      Serial.printf("maxBlobArea set to %u - a candidate pip larger than this (in pixels) is rejected (too big to be a real pip)\n",
+                     DieReaderConfig::maxBlobArea);
     }
   }
 }

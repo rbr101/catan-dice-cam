@@ -37,6 +37,11 @@ extern bool rollWatchEnabled;
 // any of them.
 void saveTuningConfig();
 
+// Restores adaptiveOffset/adaptiveRadius/minBlobArea/maxBlobArea/exposure/
+// ledBrightness/apiEndpoint/watchIntervalMs to their compiled-in defaults
+// and persists it - see resetTuningToDefaults() in main.cpp.
+void resetTuningToDefaults();
+
 // Flash LED brightness (0-255), driven via PWM rather than a plain on/off
 // - see setLedBrightness() in main.cpp for why (overexposure/blooming at
 // full brightness).
