@@ -23,14 +23,14 @@ automatically, but it also works standalone via its own web UI.
   than needing a single fixed brightness cutoff (see
   [How detection works](#-how-detection-works))
 - Web UI: live camera view, WiFi setup (self-service access point, no
-  hardcoded credentials needed), live detection tuning (no reflash), and a
+  hardcoded credentials needed), live camera settings (no reflash), and a
   configurable **API endpoint** that every completed reading is POSTed to -
   built for [smart-catanv2](https://github.com/rbr101/smart-catanv2)'s
   `/setDice` endpoint, but usable for anything that accepts `dice1`/`dice2`
   query parameters
 - Onboard flash LED driven via PWM for consistent, tunable lighting
-- All tuning (thresholds, exposure, LED brightness, the API endpoint) is
-  persisted to flash, so it survives a power cycle
+- All settings (die size, exposure, LED brightness, the API endpoint) are
+  persisted to flash, so they survive a power cycle
 - Serial commands for calibration without needing the web UI at all
 
 ---
@@ -106,12 +106,10 @@ and drops the setup AP. From then on it's reachable at
 
 Point the camera straight down at the spot where dice land, close enough
 that each die is a reasonably large part of the frame but with the whole
-landing area still in view. Use the **Tuning** panel's live camera view plus
-the "blobs found" count in a "Read dice" result to sanity-check the framing
-and adjust `adaptiveRadius`/`adaptiveOffset` for your specific distance and
-lighting (see [Tuning](#tuning-panel) below) - the defaults were tuned for
-one particular rig and will very likely need re-tuning for a different
-camera height, tray surface, or lighting setup.
+landing area still in view. Then, under **Setup**, set **Die size** to the
+width of one die in the camera image (320 pixels wide), and check with the
+photo and a "Read dice" that rolls are read correctly. If the image is
+washed out or too dark, adjust **Exposure** or **LED brightness**.
 
 ---
 
@@ -141,25 +139,14 @@ Everything below lives at `http://catan-dice-eye.local/` (or the setup AP's
     watcher and the actual pip reads always see the same lighting; full
     brightness this close to a glossy die can overexpose/wash out the
     contrast, so this is usually turned down rather than left maxed out.
+  - **Die size** - the width of one die in the camera image, in pixels. The
+    expected pip size and spacing follow from it, so this is the one setting
+    to change if you move the camera or use other dice.
+  - **Exposure** - the camera sensor's fixed exposure value (0-1200). It's
+    deliberately not automatic, so brightness stays the same from frame to
+    frame.
   - **WiFi** - shows current connection status, lets you scan for and connect
     to a network (see [First boot](#first-boot---connecting-it-to-wifi)).
-- **Tuning** - live detection/lighting tuning, applied immediately with no
-  reflash:
-  - **Adaptive offset** - how much darker (or lighter) than its local
-    surroundings a pixel must be to count as part of a pip. Lower catches
-    fainter pips but is more sensitive to background noise/texture; higher
-    is stricter.
-  - **Adaptive radius** - the size (in pixels) of the "local surroundings"
-    window used above. Must stay comfortably smaller than a single die face,
-    or the window bleeds past the die's edge into the background and washes
-    out the contrast it's trying to measure.
-  - **Min/max pip area** - blobs smaller or larger than this (in pixels) are
-    ignored.
-  - **Die size** - the width of one die in the camera image, in pixels. Used
-    to tell one die from two, so set it again if the camera height changes.
-  - **Exposure** - the camera sensor's fixed exposure value (0-1200; exposure
-    is deliberately *not* auto/adaptive, so brightness stays consistent
-    frame to frame, which the thresholding depends on).
 
 The result of a read (manual or automatic) is shown as e.g. `4 + 6 = 10
 (5/5 agreed)`. If the captures disagree too much it shows `Not sure: 4 + 6
@@ -180,7 +167,7 @@ noted.
 | `GET /latest` | The most recent completed reading (manual or automatic), with an incrementing `seq` - poll this to pick up automatic reads without triggering one yourself. |
 | `GET /photo` | JPEG of the last reading's camera frame; 404 if nothing has been read since boot. |
 | `GET /autodetect?enabled=1\|0` | Enable/disable the background roll-detection watcher. |
-| `GET /tuning?adaptiveOffset=&adaptiveRadius=&minBlobArea=&maxBlobArea=&dieSize=&exposure=&ledBrightness=&apiEndpoint=` | Get (no args) or set any subset of the tuning values in [Tuning](#tuning-panel) above; persists to flash. |
+| `GET /tuning?dieSize=&exposure=&ledBrightness=&apiEndpoint=&watchIntervalMs=&samples=&batteryMode=` | Get (no args) or set any subset of the settings; persists to flash. |
 | `GET /wifi/status` | `{connected, ssid, ip, mac, apActive}` |
 | `GET /wifi/scan` | JSON array of `{ssid, rssi, secure}` for nearby networks. |
 | `GET /wifi/connect?ssid=&password=` | Join a network; saves it on success. |
@@ -268,13 +255,11 @@ parameters, not just smart-catanv2's.
    unthrottled live stream would) - once it sees a burst of change (the dice
    being thrown) followed by a couple of quiet checks in a row (they've
    settled), it automatically runs a voted read. If the dice still lie exactly
-   where they did at the last reported roll (a hand or shadow passed by),
-   it isn't reported again.
+   where they did at the last reported roll (a hand or shadow passed by, or
+   the board woke up in Battery mode), it isn't reported again.
 
-All of the pipeline's tunable parameters (adaptive offset/radius, blob area
-range, shape thresholds, exposure, LED brightness) are exposed through the
-Tuning panel and/or the serial commands below, since the right values depend
-entirely on your specific camera height, lighting, and dice size.
+The pixel sizes used along the way (pip area, spacing, averaging radius) all
+follow from the **Die size** setting.
 
 ---
 
@@ -286,13 +271,11 @@ handy, or for debugging the raw camera image.
 | Command | Description |
 |---|---|
 | `r` | Trigger a single (unvoted) read and print the result. |
-| `t` | Print the current tuning values (ROI, adaptive offset/radius, blob area range). |
+| `t` | Print the current settings (ROI, die size, LED brightness). |
 | `c` | ASCII-art view of the actual adaptive foreground mask for the last capture - what the pipeline sees as "pip" vs. "background". |
 | `g` | Raw grayscale ASCII-art view of the last capture (a 10-level brightness ramp) - useful for checking exposure/framing. |
 | `f` | Full-frame grayscale view with the region-of-interest outlined, for checking the crop. |
 | `eNNN` | Set exposure (0-1200), e.g. `e50`. |
-| `aNNN` | Set the adaptive threshold offset, e.g. `a15`. |
-| `dNNN` | Set the adaptive threshold radius, e.g. `d8`. |
 | `lNNN` | Set the flash LED brightness (0-255), e.g. `l180`. |
 
 ---

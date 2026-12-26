@@ -35,16 +35,10 @@ bool encodeLastFrame(uint8_t **jpg, size_t *len);
 void rollWatchLoop();
 extern bool rollWatchEnabled;
 
-// Persists the current adaptiveOffset/adaptiveRadius/exposure/
-// ledBrightness tuning to flash (see loadTuningConfig() in main.cpp,
+// Persists the current dieSize/exposure/ledBrightness etc. to flash (see loadTuningConfig() in main.cpp,
 // called once at boot) so it survives a power cycle - call after changing
 // any of them.
 void saveTuningConfig();
-
-// Restores the detection settings in the web UI's Tuning panel to their
-// compiled-in defaults
-// and persists it - see resetTuningToDefaults() in main.cpp.
-void resetTuningToDefaults();
 
 // Flash LED brightness (0-255), driven via PWM rather than a plain on/off
 // - see setLedBrightness() in main.cpp for why (overexposure/blooming at
