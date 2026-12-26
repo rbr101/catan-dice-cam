@@ -19,6 +19,7 @@
 #include "dice_capture.h"
 #include "wifi_manager.h"
 #include "web_server.h"
+#include "ota_update.h"
 #include <esp_heap_caps.h>
 #include <Preferences.h>
 #include <HTTPClient.h>
@@ -781,6 +782,7 @@ void setup()
 
   wifiManagerSetup();
   webServerSetup();
+  otaSetup();
   Serial.println("Web UI ready - open http://<ip-or-catan-dice-eye.local>/ (or join the 'catan-dice-eye' AP if not yet connected to WiFi).");
 
   // Only now - camera, WiFi and the web server are all ready - turn the
@@ -794,6 +796,7 @@ void loop()
 {
   wifiManagerLoop();
   webServerLoop();
+  otaLoop();
   rollWatchLoop();
   batteryModeLoop();
 
