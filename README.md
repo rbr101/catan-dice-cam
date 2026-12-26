@@ -243,7 +243,8 @@ parameters, not just smart-catanv2's.
 4. **Connected-component labeling** finds each candidate pip blob, then a
    shape filter (area range, aspect ratio, "extent"/fill-ratio) rejects
    anything that isn't round enough to plausibly be a pip - shadows, texture
-   noise, and gradient edges tend to fail this.
+   noise, and gradient edges tend to fail this. So do pips on the side of a
+   die near the edge of the frame, which look flattened from above.
 5. **2-cluster split**: all accepted blobs across the whole region of
    interest are split into two spatial clusters (a small fixed-iteration
    k-means, seeded from the two mutually farthest-apart blobs) - one per

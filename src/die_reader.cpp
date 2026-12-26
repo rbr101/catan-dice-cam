@@ -17,6 +17,9 @@ namespace DieReaderConfig
   // their own bounding box well (shadows, gradient edges, motion blur).
   float minAspectRatio = 0.55f; // min(bboxW,bboxH) / max(bboxW,bboxH)
   float minExtent = 0.55f;      // area / (bboxW * bboxH)
+  // On real frames, pips on the side of a die measured 0.34-0.52 and pips on
+  // the top face 0.72-1.00.
+  float minRoundness = 0.62f;
 
   // Needs to stay comfortably smaller than a single die face, or the
   // window bleeds past the die's edge into the background (which, on a
@@ -520,6 +523,7 @@ TwoDiceReading readTwoDiceFromGrayscale(const uint8_t *pixels, uint16_t width, u
   {
     uint32_t area = 0;
     uint32_t sumX = 0, sumY = 0;
+    uint64_t sumXX = 0, sumYY = 0, sumXY = 0;
     uint16_t minX = UINT16_MAX, maxX = 0, minY = UINT16_MAX, maxY = 0;
     bool touchesBorder = false;
   };
@@ -537,6 +541,9 @@ TwoDiceReading readTwoDiceFromGrayscale(const uint8_t *pixels, uint16_t width, u
       b.area++;
       b.sumX += col;
       b.sumY += row;
+      b.sumXX += (uint32_t)col * col;
+      b.sumYY += (uint32_t)row * row;
+      b.sumXY += (uint32_t)col * row;
       if (col < b.minX) b.minX = col;
       if (col > b.maxX) b.maxX = col;
       if (row < b.minY) b.minY = row;
@@ -568,6 +575,16 @@ TwoDiceReading readTwoDiceFromGrayscale(const uint8_t *pixels, uint16_t width, u
     float aspectRatio = (float)min(bboxW, bboxH) / (float)max(bboxW, bboxH);
     float extent = (float)b.area / (float)((uint32_t)bboxW * bboxH);
     if (aspectRatio < minAspectRatio || extent < minExtent)
+      continue;
+
+    // Axes of the best-fit ellipse, from the blob's second moments.
+    double meanX = (double)b.sumX / b.area, meanY = (double)b.sumY / b.area;
+    float varX = (double)b.sumXX / b.area - meanX * meanX;
+    float varY = (double)b.sumYY / b.area - meanY * meanY;
+    float covXY = (double)b.sumXY / b.area - meanX * meanY;
+    float mid = (varX + varY) / 2;
+    float spread = sqrtf((varX - varY) * (varX - varY) / 4 + covXY * covXY);
+    if (mid - spread < minRoundness * minRoundness * (mid + spread))
       continue;
 
     accepted[acceptedCount].x = (uint16_t)(b.sumX / b.area);

@@ -57,6 +57,11 @@ namespace DieReaderConfig
   extern float minAspectRatio; // min(bboxW,bboxH) / max(bboxW,bboxH)
   extern float minExtent;      // area / (bboxW * bboxH)
 
+  // Minor/major axis of the blob's best-fit ellipse, at any angle (the
+  // bounding box above misses a diagonal streak). Rejects pips seen on the
+  // side of a die, which the camera's viewing angle flattens.
+  extern float minRoundness;
+
   // Adaptive (local-mean) thresholding: a pixel counts as a pip when it's
   // more than `adaptiveOffset` darker (or lighter, if !pipsAreDark) than
   // the average brightness of its own neighborhood, rather than compared
