@@ -25,10 +25,12 @@
 #include <Preferences.h>
 #include <HTTPClient.h>
 #include <esp_sleep.h>
+#include <driver/rtc_io.h>
 
 // Capacitive touch button (a plain digital-output module, e.g. TTP223 -
-// not the ESP32's native touch-sensing peripheral), used only as the deep
-// sleep wake source in Battery mode (see BatteryMode below). Must be an
+// not the ESP32's native touch-sensing peripheral). Wakes the board from
+// deep sleep in Battery mode (see BatteryMode below), and a double tap turns
+// Battery mode on or off (see TouchButton below). Must be an
 // RTC-capable GPIO for esp_sleep_enable_ext0_wakeup() to work on it.
 #define BATTERY_WAKE_GPIO 14
 
@@ -652,6 +654,77 @@ void batteryModeLoop()
   esp_deep_sleep_start();                                        // never returns - next wake re-runs setup()
 }
 
+// Double tap on the touch button toggles Battery mode. The button is sampled
+// from its own small task, because loop() can be busy for seconds (a voted
+// read, connecting to WiFi) and would miss taps.
+namespace TouchButton
+{
+  const uint32_t DOUBLE_TAP_MS = 700;
+  // The tap that wakes the board counts as the first one. The board needs a
+  // moment to start before it can see the second, so allow more time.
+  const uint32_t DOUBLE_TAP_AFTER_WAKE_MS = 2000;
+
+  static volatile bool doubleTapped = false;
+
+  static void task(void *)
+  {
+    bool waitingForSecond = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0;
+    uint32_t firstTapMs = millis();
+    uint32_t windowMs = DOUBLE_TAP_AFTER_WAKE_MS;
+    bool wasPressed = digitalRead(BATTERY_WAKE_GPIO);
+
+    while (true)
+    {
+      delay(20); // also debounces
+      bool pressed = digitalRead(BATTERY_WAKE_GPIO);
+      if (pressed && !wasPressed)
+      {
+        if (waitingForSecond && millis() - firstTapMs <= windowMs)
+        {
+          doubleTapped = true;
+          waitingForSecond = false;
+        }
+        else
+        {
+          waitingForSecond = true;
+          firstTapMs = millis();
+          windowMs = DOUBLE_TAP_MS;
+        }
+      }
+      wasPressed = pressed;
+    }
+  }
+}
+
+static void touchButtonSetup()
+{
+  rtc_gpio_deinit((gpio_num_t)BATTERY_WAKE_GPIO); // still in RTC mode after a wake from deep sleep
+  pinMode(BATTERY_WAKE_GPIO, INPUT_PULLDOWN);     // no phantom taps if no button is connected
+  xTaskCreate(TouchButton::task, "touch", 2048, nullptr, 2, nullptr);
+}
+
+static void touchButtonLoop()
+{
+  if (!TouchButton::doubleTapped)
+    return;
+  TouchButton::doubleTapped = false;
+
+  setBatteryModeEnabled(!batteryModeEnabled);
+  saveTuningConfig();
+  noteWebActivity(); // restart the idle timer
+  Serial.printf("Double tap - battery mode %s\n", batteryModeEnabled ? "on" : "off");
+
+  // Confirm with the flash LED: 2 blinks = on, 4 blinks = off.
+  uint8_t brightness = ledBrightness;
+  for (int i = 0; i < (batteryModeEnabled ? 2 : 4); i++)
+  {
+    setLedBrightness(0);
+    delay(150);
+    setLedBrightness(brightness);
+    delay(150);
+  }
+}
+
 // Coarse ASCII-art dump of the last ROI (downsampled) so you can sanity
 // check the crop/threshold from just the serial monitor - '#' where the
 // pipeline saw a pip pixel, '.' otherwise. Runs the actual adaptive
@@ -752,6 +825,7 @@ static void printFullFrameDebug()
 void setup()
 {
   Serial.begin(115200);
+  touchButtonSetup(); // first, so a second tap right after waking isn't missed
   delay(200);
   Serial.println("\nCatan dice-eye starting...");
 
@@ -792,6 +866,7 @@ void loop()
   webServerLoop();
   otaLoop();
   rollWatchLoop();
+  touchButtonLoop();
   batteryModeLoop();
 
   if (Serial.available())

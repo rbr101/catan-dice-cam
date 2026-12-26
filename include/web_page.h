@@ -154,6 +154,7 @@ autoToggle.addEventListener('change', () => {
 });
 
 const batteryStatus = document.getElementById('batteryStatus');
+let batterySaving = false; // don't let a poll undo the checkbox while it's being saved
 batteryToggle.addEventListener('change', () => {
   // The board can be asleep (or about to fall asleep) right when this
   // fires, so the request can silently fail to reach it - verify the
@@ -161,6 +162,7 @@ batteryToggle.addEventListener('change', () => {
   // it worked just because the checkbox was clicked.
   const requested = batteryToggle.checked;
   batteryStatus.textContent = 'Saving...';
+  batterySaving = true;
   fetch('/tuning?batteryMode=' + (requested ? 1 : 0)).then(r => r.json()).then(data => {
     if (data.batteryMode !== requested) {
       batteryToggle.checked = data.batteryMode;
@@ -176,7 +178,7 @@ batteryToggle.addEventListener('change', () => {
   }).catch(() => {
     batteryToggle.checked = !requested;
     batteryStatus.textContent = "Board unreachable (asleep?) - press the touch button and try again";
-  });
+  }).finally(() => { batterySaving = false; });
 });
 
 // Picks up results from automatic roll detection (the board watches for a
@@ -186,6 +188,7 @@ batteryToggle.addEventListener('change', () => {
 let lastSeq = -1;
 function pollLatest() {
   fetch('/latest').then(r => r.json()).then(data => {
+    if (!batterySaving) batteryToggle.checked = data.batteryMode;
     if (data.seq !== lastSeq) {
       lastSeq = data.seq;
       if (data.seq > 0) applyReading(data);

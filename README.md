@@ -130,6 +130,11 @@ Everything below lives at `http://catan-dice-eye.local/` (or the setup AP's
 - **Auto-detect rolls** - toggles the background motion-watcher (see
   [How detection works](#-how-detection-works)) on/off, e.g. to pause it
   while fiddling with the camera or doing a manual test.
+- **Battery mode** - the board sleeps between rolls and wakes on the touch
+  button (a TTP223-style module on GPIO14). A double tap on that button also
+  turns it on or off: the LED blinks twice for on, four times for off. When
+  the board is asleep, the first tap wakes it, so leave about a second
+  before the second.
 - **Setup** - board settings and WiFi:
   - **API endpoint** - see [Reporting results elsewhere](#-reporting-results-elsewhere).
   - **Auto-detect check interval** - how often the motion-watcher checks the
