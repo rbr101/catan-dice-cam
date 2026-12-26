@@ -9,8 +9,6 @@ namespace DieReaderConfig
   // with the 'f' serial command (full-frame view with the ROI outlined).
   uint16_t roiX = 10, roiY = 10, roiW = 300, roiH = 220;
   bool pipsAreDark = true;
-  uint16_t minBlobArea = 20;
-  uint16_t maxBlobArea = 500;
   // Shape filtering, matching the technique in
   // https://github.com/0015/ESP32-OpenCV-Projects/blob/main/dice_dice/README.md:
   // pips are round, so reject blobs that are stretched-out or don't fill
@@ -21,23 +19,35 @@ namespace DieReaderConfig
   // the top face 0.72-1.00.
   float minRoundness = 0.62f;
 
-  // Needs to stay comfortably smaller than a single die face, or the
-  // window bleeds past the die's edge into the background (which, on a
-  // textured tray, can be nowhere near as bright as the face itself) and
-  // drags the local mean down - washing out the pip/face contrast instead
-  // of measuring it. Tune live over serial with 'dNNN' (radius) and
-  // 'aNNN' (offset), or from the web UI's Tuning panel - no rebuild
-  // needed - alongside minBlobArea/maxBlobArea if the camera distance
-  // changes. These are just the first-boot values: whatever's actually
-  // been tuned in is persisted to flash and reloaded over these on every
-  // boot - see loadTuningConfig() in main.cpp.
-  uint8_t adaptiveRadius = 6;
-  uint8_t adaptiveOffset = 20;
-
-  uint8_t dieSize = 41;
+  uint8_t dieSize = 41; // first-boot value - see loadTuningConfig() in main.cpp
 }
 
 using namespace DieReaderConfig;
+
+// Adaptive (local-mean) thresholding: a pixel counts as a pip when it's more
+// than ADAPTIVE_OFFSET darker (or lighter, if !pipsAreDark) than the average
+// brightness around it, rather than compared against one cutoff for the whole
+// ROI, which varying background and lighting would pull around. On real
+// frames, 18-22 found every pip in both overexposed and dim light.
+static const uint8_t ADAPTIVE_OFFSET = 20;
+
+// Radius of that neighborhood: well below a die face, so it doesn't reach the
+// background around the die.
+static uint8_t adaptiveRadius()
+{
+  return max(2, (int)lroundf(dieSize * 0.15f));
+}
+
+// Accepted pip area, in pixels. Pips measured 1.7-4.7% of the die face; the
+// range is wide because the shape checks do the real filtering.
+static uint32_t minPipArea()
+{
+  return (uint32_t)(dieSize * dieSize * 0.012f);
+}
+static uint32_t maxPipArea()
+{
+  return (uint32_t)(dieSize * dieSize * 0.3f);
+}
 
 // Separable box blur (horizontal pass then vertical pass), each done with
 // an O(1)-per-pixel sliding window sum - unlike a naive O(radius^2)-per-
@@ -195,12 +205,12 @@ void computeForegroundMask(const uint8_t *roiPixels, uint16_t rw, uint16_t rh, u
   // Large-radius blur of the ORIGINAL (unsmoothed) pixels: an estimate of
   // "what's the die face's own brightness right around here", which a
   // pip's own darkness barely dents given a window several times its size.
-  boxBlur(roiPixels, localMean, rw, rh, adaptiveRadius, scratch);
+  boxBlur(roiPixels, localMean, rw, rh, adaptiveRadius(), scratch);
 
   for (uint32_t i = 0; i < pixelCount; i++)
   {
     int diff = pipsAreDark ? ((int)localMean[i] - smallBlurred[i]) : ((int)smallBlurred[i] - localMean[i]);
-    mask[i] = diff > adaptiveOffset ? 1 : 0;
+    mask[i] = diff > ADAPTIVE_OFFSET ? 1 : 0;
   }
 
   // Morphological closing (dilate then erode): a glossy pip can catch a
@@ -434,7 +444,7 @@ TwoDiceReading readTwoDiceFromGrayscale(const uint8_t *pixels, uint16_t width, u
   computeForegroundMask(roiCopy, rw, rh, mask);
   heap_caps_free(roiCopy);
 
-  result.threshold = adaptiveOffset; // not a pixel cutoff anymore, just the offset used - kept for API/debug continuity
+  result.threshold = ADAPTIVE_OFFSET; // not a pixel cutoff anymore, just the offset used - kept for API/debug continuity
 
   uint16_t *labels = (uint16_t *)heap_caps_malloc(pixelCount * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
   if (!labels)
@@ -567,7 +577,7 @@ TwoDiceReading readTwoDiceFromGrayscale(const uint8_t *pixels, uint16_t width, u
     BlobAccum &b = accum[l];
     if (b.area == 0 || b.touchesBorder)
       continue;
-    if (b.area < minBlobArea || b.area > maxBlobArea)
+    if (b.area < minPipArea() || b.area > maxPipArea())
       continue;
 
     uint16_t bboxW = b.maxX - b.minX + 1;

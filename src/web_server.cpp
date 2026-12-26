@@ -153,55 +153,12 @@ static void handleAutoDetect()
   server.send(200, "application/json", response);
 }
 
-// Live tuning from the web UI, in place of the serial-only 'a'/'d'/'e'
-// commands - handy since the board is usually somewhere out of reach of a
-// serial cable once it's actually mounted over a dice tray. GET with no
-// args just reports the current values.
+// The Setup panel's board and camera settings, plus Samples and Battery mode
+// from the main page. GET with no args just reports the current values.
 static void handleTuning()
 {
   noteWebActivity();
-  if (server.hasArg("reset"))
-  {
-    resetTuningToDefaults();
-    JsonDocument doc;
-    doc["adaptiveOffset"] = DieReaderConfig::adaptiveOffset;
-    doc["adaptiveRadius"] = DieReaderConfig::adaptiveRadius;
-    doc["minBlobArea"] = DieReaderConfig::minBlobArea;
-    doc["maxBlobArea"] = DieReaderConfig::maxBlobArea;
-    doc["dieSize"] = DieReaderConfig::dieSize;
-    doc["ledBrightness"] = ledBrightness;
-    doc["apiEndpoint"] = apiEndpoint;
-    doc["batteryMode"] = batteryModeEnabled;
-    doc["watchIntervalMs"] = watchIntervalMs;
-    sensor_t *sensor = esp_camera_sensor_get();
-    doc["exposure"] = sensor ? sensor->status.aec_value : 0;
-    String response;
-    serializeJson(doc, response);
-    server.send(200, "application/json", response);
-    return;
-  }
-
   bool changed = false;
-  if (server.hasArg("adaptiveOffset"))
-  {
-    DieReaderConfig::adaptiveOffset = (uint8_t)constrain(server.arg("adaptiveOffset").toInt(), 0, 255);
-    changed = true;
-  }
-  if (server.hasArg("adaptiveRadius"))
-  {
-    DieReaderConfig::adaptiveRadius = (uint8_t)constrain(server.arg("adaptiveRadius").toInt(), 1, 255);
-    changed = true;
-  }
-  if (server.hasArg("minBlobArea"))
-  {
-    DieReaderConfig::minBlobArea = (uint16_t)constrain(server.arg("minBlobArea").toInt(), 1, 10000);
-    changed = true;
-  }
-  if (server.hasArg("maxBlobArea"))
-  {
-    DieReaderConfig::maxBlobArea = (uint16_t)constrain(server.arg("maxBlobArea").toInt(), 1, 10000);
-    changed = true;
-  }
   if (server.hasArg("dieSize"))
   {
     DieReaderConfig::dieSize = (uint8_t)constrain(server.arg("dieSize").toInt(), 10, 200);
@@ -243,10 +200,6 @@ static void handleTuning()
     saveTuningConfig(); // persists to flash so it survives a power cycle
 
   JsonDocument doc;
-  doc["adaptiveOffset"] = DieReaderConfig::adaptiveOffset;
-  doc["adaptiveRadius"] = DieReaderConfig::adaptiveRadius;
-  doc["minBlobArea"] = DieReaderConfig::minBlobArea;
-  doc["maxBlobArea"] = DieReaderConfig::maxBlobArea;
   doc["dieSize"] = DieReaderConfig::dieSize;
   doc["ledBrightness"] = ledBrightness;
   doc["apiEndpoint"] = apiEndpoint;

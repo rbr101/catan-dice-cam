@@ -42,7 +42,6 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
   <div class="row">
     <button id="readBtn">Read dice</button>
     <button class="gear-button" id="setupBtn">Setup</button>
-    <button class="gear-button" id="tuningBtn">Tuning</button>
   </div>
   <div class="row">
     <label><input type="checkbox" id="autoToggle" checked> Auto-detect rolls</label>
@@ -63,6 +62,12 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       <input type="number" id="watchIntervalInput" class="settings-input" min="100" max="10000">
       <label>LED brightness (0-255)</label>
       <input type="number" id="ledInput" class="settings-input" min="0" max="255">
+      <h3>Camera</h3>
+      <p>Only needs changing if you move the camera, or change the dice or lighting.</p>
+      <label>Die size (width of one die in the camera image, px)</label>
+      <input type="number" id="dieSizeInput" class="settings-input" min="10" max="200">
+      <label>Exposure (0-1200, higher = brighter)</label>
+      <input type="number" id="exposureInput" class="settings-input" min="0" max="1200">
       <br><br>
       <button id="saveSetupBtn">Save</button>
       <span id="setupStatus"></span>
@@ -80,31 +85,6 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       <span id="connectStatus"></span>
       <br><br>
       <button id="closeSetupBtn" style="background:#888">Close</button>
-    </div>
-  </div>
-
-  <div id="tuningModal" class="modal">
-    <div class="modal-content">
-      <h2>Detection Tuning</h2>
-      <p>Normally no need to change these. If the camera height changes, adjust the die size and pip areas; if the lighting changes, the exposure and offset.</p>
-      <label>Adaptive offset (contrast needed to count as a pip, 0-255)</label>
-      <input type="number" id="offsetInput" class="settings-input" min="0" max="255">
-      <label>Adaptive radius (must stay smaller than a single die face, px)</label>
-      <input type="number" id="radiusInput" class="settings-input" min="1" max="255">
-      <label>Min pip area (px&sup2; - a candidate pip smaller than this is rejected as noise)</label>
-      <input type="number" id="minAreaInput" class="settings-input" min="1" max="10000">
-      <label>Max pip area (px&sup2; - a candidate pip larger than this is rejected)</label>
-      <input type="number" id="maxAreaInput" class="settings-input" min="1" max="10000">
-      <label>Die size (width of one die in the camera image, px)</label>
-      <input type="number" id="dieSizeInput" class="settings-input" min="10" max="200">
-      <label>Exposure (0-1200)</label>
-      <input type="number" id="exposureInput" class="settings-input" min="0" max="1200">
-      <br><br>
-      <button id="applyTuningBtn">Apply</button>
-      <button id="resetTuningBtn" style="background:#a53a3a">Reset to defaults</button>
-      <span id="tuningStatus"></span>
-      <br><br>
-      <button id="closeTuningBtn" style="background:#888">Close</button>
     </div>
   </div>
 
@@ -244,12 +224,16 @@ function loadWifiStatus() {
 const apiEndpointInput = document.getElementById('apiEndpointInput');
 const watchIntervalInput = document.getElementById('watchIntervalInput');
 const ledInput = document.getElementById('ledInput');
+const dieSizeInput = document.getElementById('dieSizeInput');
+const exposureInput = document.getElementById('exposureInput');
 const setupStatus = document.getElementById('setupStatus');
 
 function applyBoardSettings(data) {
   apiEndpointInput.value = data.apiEndpoint;
   watchIntervalInput.value = data.watchIntervalMs;
   ledInput.value = data.ledBrightness;
+  dieSizeInput.value = data.dieSize;
+  exposureInput.value = data.exposure;
 }
 function loadBoardSettings() {
   setupStatus.textContent = '';
@@ -260,7 +244,9 @@ document.getElementById('saveSetupBtn').addEventListener('click', () => {
   const params = new URLSearchParams({
     apiEndpoint: apiEndpointInput.value.trim(),
     watchIntervalMs: watchIntervalInput.value,
-    ledBrightness: ledInput.value
+    ledBrightness: ledInput.value,
+    dieSize: dieSizeInput.value,
+    exposure: exposureInput.value
   });
   setupStatus.textContent = 'Saving...';
   fetch('/tuning?' + params.toString()).then(r => r.json()).then(data => {
@@ -310,59 +296,6 @@ document.getElementById('connectBtn').addEventListener('click', () => {
 });
 window.addEventListener('click', (e) => { if (e.target == setupModal) setupModal.style.display = 'none'; });
 
-const tuningModal = document.getElementById('tuningModal');
-const offsetInput = document.getElementById('offsetInput');
-const radiusInput = document.getElementById('radiusInput');
-const minAreaInput = document.getElementById('minAreaInput');
-const maxAreaInput = document.getElementById('maxAreaInput');
-const dieSizeInput = document.getElementById('dieSizeInput');
-const exposureInput = document.getElementById('exposureInput');
-const tuningStatus = document.getElementById('tuningStatus');
-
-function applyTuningValues(data) {
-  offsetInput.value = data.adaptiveOffset;
-  radiusInput.value = data.adaptiveRadius;
-  minAreaInput.value = data.minBlobArea;
-  maxAreaInput.value = data.maxBlobArea;
-  dieSizeInput.value = data.dieSize;
-  exposureInput.value = data.exposure;
-}
-
-function loadTuning() {
-  fetch('/tuning').then(r => r.json()).then(applyTuningValues)
-    .catch(() => { tuningStatus.textContent = 'Error loading current values.'; });
-}
-
-document.getElementById('tuningBtn').addEventListener('click', () => {
-  tuningModal.style.display = 'block';
-  tuningStatus.textContent = '';
-  loadTuning();
-});
-document.getElementById('closeTuningBtn').addEventListener('click', () => { tuningModal.style.display = 'none'; });
-document.getElementById('applyTuningBtn').addEventListener('click', () => {
-  const params = new URLSearchParams({
-    adaptiveOffset: offsetInput.value,
-    adaptiveRadius: radiusInput.value,
-    minBlobArea: minAreaInput.value,
-    maxBlobArea: maxAreaInput.value,
-    dieSize: dieSizeInput.value,
-    exposure: exposureInput.value
-  });
-  tuningStatus.textContent = 'Applying...';
-  fetch('/tuning?' + params.toString()).then(r => r.json()).then(data => {
-    applyTuningValues(data);
-    tuningStatus.textContent = 'Applied.';
-  }).catch(() => { tuningStatus.textContent = 'Error applying.'; });
-});
-document.getElementById('resetTuningBtn').addEventListener('click', () => {
-  if (!confirm('Reset all detection tuning to defaults? This also overwrites your saved values.')) return;
-  tuningStatus.textContent = 'Resetting...';
-  fetch('/tuning?reset=1').then(r => r.json()).then(data => {
-    applyTuningValues(data);
-    tuningStatus.textContent = 'Reset to defaults.';
-  }).catch(() => { tuningStatus.textContent = 'Error resetting.'; });
-});
-window.addEventListener('click', (e) => { if (e.target == tuningModal) tuningModal.style.display = 'none'; });
 </script>
 </body>
 </html>

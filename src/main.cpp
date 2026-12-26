@@ -41,7 +41,7 @@ static uint16_t lastFullW = 0, lastFullH = 0;
 // Flash LED driven via PWM rather than a plain digitalWrite, so its
 // brightness is tunable - at full brightness this close to a glossy white
 // die, it can overexpose/bloom out exactly the contrast the detection
-// pipeline depends on (see the 'l' serial command and the web Tuning
+// pipeline depends on (see the 'l' serial command and the web Setup
 // panel). Channel/timer chosen well away from LEDC_CHANNEL_0/TIMER_0,
 // which the camera driver itself uses for XCLK generation (see
 // initCamera() below).
@@ -102,22 +102,18 @@ void setBatteryModeEnabled(bool enabled)
     rollWatchEnabled = true; // battery mode relies entirely on the roll watcher to catch a roll during its brief awake window
 }
 
-// Persists adaptiveOffset/adaptiveRadius/exposure/ledBrightness/
+// Persists dieSize/exposure/ledBrightness/
 // apiEndpoint/readSamples/watchIntervalMs/batteryModeEnabled across power
 // cycles - the values above/in DieReaderConfig (die_reader.cpp) and the
 // compiled-in default in initCamera() below are just what a never-tuned
 // board starts from; whatever's actually been dialed in via the web UI's
-// Tuning panel (or the 'a'/'d'/'e'/'l' serial commands) overrides them on
+// Setup panel (or the 'e'/'l' serial commands) overrides them on
 // every boot after the first save.
 static Preferences tuningPrefs;
 
 static void loadTuningConfig()
 {
   tuningPrefs.begin("tuning", true); // read-only
-  DieReaderConfig::adaptiveOffset = tuningPrefs.getUChar("offset", DieReaderConfig::adaptiveOffset);
-  DieReaderConfig::adaptiveRadius = tuningPrefs.getUChar("radius", DieReaderConfig::adaptiveRadius);
-  DieReaderConfig::minBlobArea = tuningPrefs.getUShort("minArea", DieReaderConfig::minBlobArea);
-  DieReaderConfig::maxBlobArea = tuningPrefs.getUShort("maxArea", DieReaderConfig::maxBlobArea);
   DieReaderConfig::dieSize = tuningPrefs.getUChar("dieSize", DieReaderConfig::dieSize);
   int exposure = tuningPrefs.getInt("exposure", 20);
   // Only records the brightness here - deliberately NOT applied yet (no
@@ -141,10 +137,6 @@ void saveTuningConfig()
 {
   sensor_t *sensor = esp_camera_sensor_get();
   tuningPrefs.begin("tuning", false); // read-write
-  tuningPrefs.putUChar("offset", DieReaderConfig::adaptiveOffset);
-  tuningPrefs.putUChar("radius", DieReaderConfig::adaptiveRadius);
-  tuningPrefs.putUShort("minArea", DieReaderConfig::minBlobArea);
-  tuningPrefs.putUShort("maxArea", DieReaderConfig::maxBlobArea);
   tuningPrefs.putUChar("dieSize", DieReaderConfig::dieSize);
   tuningPrefs.putInt("exposure", sensor ? sensor->status.aec_value : 20);
   tuningPrefs.putString("apiEndpoint", apiEndpoint);
@@ -153,25 +145,6 @@ void saveTuningConfig()
   tuningPrefs.putBool("batteryMode", batteryModeEnabled);
   tuningPrefs.putUChar("samples", readSamples);
   tuningPrefs.end();
-}
-
-// Restores the fields in the web UI's Tuning panel to their compiled-in
-// defaults and persists that - called from handleTuning()'s
-// GET /tuning?reset=1 (web_server.cpp). Leaves the Setup panel's settings
-// (API endpoint, check interval, LED) and the main page's alone. NOTE: these
-// literals must stay in sync with DieReaderConfig's initializers
-// (die_reader.cpp) and the exposure default in loadTuningConfig().
-void resetTuningToDefaults()
-{
-  DieReaderConfig::adaptiveOffset = 20;
-  DieReaderConfig::adaptiveRadius = 6;
-  DieReaderConfig::minBlobArea = 20;
-  DieReaderConfig::maxBlobArea = 500;
-  DieReaderConfig::dieSize = 41;
-  sensor_t *sensor = esp_camera_sensor_get();
-  if (sensor)
-    sensor->set_aec_value(sensor, 20);
-  saveTuningConfig();
 }
 
 static bool initCamera()
@@ -632,7 +605,7 @@ namespace BatteryMode
 }
 
 // Called from web_server.cpp whenever a request suggests someone actually
-// has the web UI open right now (polling /latest, or using the Tuning
+// has the web UI open right now (polling /latest, or using the Setup
 // panel) - resets battery mode's idle timer, so the board won't fall
 // asleep out from under someone mid-interaction (that would otherwise make
 // the page look broken: LED off, camera unreachable, and no way to react
@@ -699,7 +672,7 @@ static void printAsciiDebug()
     return;
   }
   computeForegroundMask(lastGrayFrame, lastFrameW, lastFrameH, mask);
-  Serial.printf("(adaptiveRadius=%u adaptiveOffset=%u)\n", adaptiveRadius, adaptiveOffset);
+  Serial.printf("(dieSize=%u)\n", dieSize);
   const int cols = 64, rows = 32;
   for (int r = 0; r < rows; r++)
   {
@@ -799,7 +772,7 @@ void setup()
 
   loadTuningConfig(); // overrides the compiled-in defaults with whatever was last saved from the web UI/serial commands
 
-  Serial.println("Camera ready. Commands: 'r' = read dice, 't' = show tuning, 'c' = thresholded ROI view, 'g' = raw grayscale ROI view, 'f' = full frame with ROI outlined, 'eNNN' = set exposure (0-1200, e.g. 'e50'), 'aNNN' = set adaptive threshold offset (e.g. 'a15'), 'dNNN' = set adaptive radius, 'lNNN' = set LED brightness (0-255), 'mNNN' = set min pip area (px), 'xNNN' = set max pip area (px).");
+  Serial.println("Camera ready. Commands: 'r' = read dice, 't' = show tuning, 'c' = thresholded ROI view, 'g' = raw grayscale ROI view, 'f' = full frame with ROI outlined, 'eNNN' = set exposure (0-1200, e.g. 'e50'), 'lNNN' = set LED brightness (0-255).");
 
   wifiManagerSetup();
   webServerSetup();
@@ -833,10 +806,7 @@ void loop()
     {
       using namespace DieReaderConfig;
       Serial.printf("roi: x=%u y=%u w=%u h=%u\n", roiX, roiY, roiW, roiH);
-      Serial.printf("pipsAreDark=%s  minBlobArea=%u (change with 'mNNN')  maxBlobArea=%u (change with 'xNNN')\n",
-                     pipsAreDark ? "true" : "false", minBlobArea, maxBlobArea);
-      Serial.printf("adaptiveRadius=%u  adaptiveOffset=%u (change offset with 'aNNN', e.g. 'a15')\n",
-                     adaptiveRadius, adaptiveOffset);
+      Serial.printf("pipsAreDark=%s\n", pipsAreDark ? "true" : "false");
       Serial.printf("dieSize=%u\n", dieSize);
       Serial.printf("ledBrightness=%u (change with 'lNNN', e.g. 'l180')\n", ledBrightness);
     }
@@ -863,44 +833,12 @@ void loop()
         Serial.printf("exposure set to %d\n", value);
       }
     }
-    else if (c == 'a')
-    {
-      int value = Serial.parseInt(); // reads the digits typed right after 'a'
-      DieReaderConfig::adaptiveOffset = (uint8_t)constrain(value, 0, 255);
-      saveTuningConfig();
-      Serial.printf("adaptiveOffset set to %u - lower catches fainter pips but risks noise, higher is stricter\n",
-                     DieReaderConfig::adaptiveOffset);
-    }
-    else if (c == 'd')
-    {
-      int value = Serial.parseInt(); // reads the digits typed right after 'd'
-      DieReaderConfig::adaptiveRadius = (uint8_t)constrain(value, 1, 255);
-      saveTuningConfig();
-      Serial.printf("adaptiveRadius set to %u - must stay smaller than a single die face or the local-mean window bleeds into the background\n",
-                     DieReaderConfig::adaptiveRadius);
-    }
     else if (c == 'l')
     {
       int value = Serial.parseInt(); // reads the digits typed right after 'l'
       setLedBrightness((uint8_t)constrain(value, 0, 255));
       saveTuningConfig();
       Serial.printf("ledBrightness set to %u\n", ledBrightness);
-    }
-    else if (c == 'm')
-    {
-      int value = Serial.parseInt(); // reads the digits typed right after 'm'
-      DieReaderConfig::minBlobArea = (uint16_t)constrain(value, 1, 10000);
-      saveTuningConfig();
-      Serial.printf("minBlobArea set to %u - a candidate pip smaller than this (in pixels) is rejected as noise\n",
-                     DieReaderConfig::minBlobArea);
-    }
-    else if (c == 'x')
-    {
-      int value = Serial.parseInt(); // reads the digits typed right after 'x'
-      DieReaderConfig::maxBlobArea = (uint16_t)constrain(value, 1, 10000);
-      saveTuningConfig();
-      Serial.printf("maxBlobArea set to %u - a candidate pip larger than this (in pixels) is rejected (too big to be a real pip)\n",
-                     DieReaderConfig::maxBlobArea);
     }
   }
 }
