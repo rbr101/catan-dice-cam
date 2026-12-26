@@ -139,6 +139,26 @@ static void handleAutoDetect()
 static void handleTuning()
 {
   noteWebActivity();
+  if (server.hasArg("reset"))
+  {
+    resetTuningToDefaults();
+    JsonDocument doc;
+    doc["adaptiveOffset"] = DieReaderConfig::adaptiveOffset;
+    doc["adaptiveRadius"] = DieReaderConfig::adaptiveRadius;
+    doc["minBlobArea"] = DieReaderConfig::minBlobArea;
+    doc["maxBlobArea"] = DieReaderConfig::maxBlobArea;
+    doc["ledBrightness"] = ledBrightness;
+    doc["apiEndpoint"] = apiEndpoint;
+    doc["batteryMode"] = batteryModeEnabled;
+    doc["watchIntervalMs"] = watchIntervalMs;
+    sensor_t *sensor = esp_camera_sensor_get();
+    doc["exposure"] = sensor ? sensor->status.aec_value : 0;
+    String response;
+    serializeJson(doc, response);
+    server.send(200, "application/json", response);
+    return;
+  }
+
   bool changed = false;
   if (server.hasArg("adaptiveOffset"))
   {
@@ -148,6 +168,16 @@ static void handleTuning()
   if (server.hasArg("adaptiveRadius"))
   {
     DieReaderConfig::adaptiveRadius = (uint8_t)constrain(server.arg("adaptiveRadius").toInt(), 1, 255);
+    changed = true;
+  }
+  if (server.hasArg("minBlobArea"))
+  {
+    DieReaderConfig::minBlobArea = (uint16_t)constrain(server.arg("minBlobArea").toInt(), 1, 10000);
+    changed = true;
+  }
+  if (server.hasArg("maxBlobArea"))
+  {
+    DieReaderConfig::maxBlobArea = (uint16_t)constrain(server.arg("maxBlobArea").toInt(), 1, 10000);
     changed = true;
   }
   if (server.hasArg("exposure"))
@@ -188,6 +218,8 @@ static void handleTuning()
   JsonDocument doc;
   doc["adaptiveOffset"] = DieReaderConfig::adaptiveOffset;
   doc["adaptiveRadius"] = DieReaderConfig::adaptiveRadius;
+  doc["minBlobArea"] = DieReaderConfig::minBlobArea;
+  doc["maxBlobArea"] = DieReaderConfig::maxBlobArea;
   doc["ledBrightness"] = ledBrightness;
   doc["apiEndpoint"] = apiEndpoint;
   doc["batteryMode"] = batteryModeEnabled;

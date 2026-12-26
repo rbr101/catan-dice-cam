@@ -72,6 +72,26 @@ AI-Thinker ESP32-CAM boards need a manual bootloader dance every time:
 4. Remove the `GPIO0`-to-`GND` bridge and reset again to boot the new
    firmware normally.
 
+### Updating over WiFi
+
+After one serial flash, later updates can go over WiFi:
+
+1. Copy `ota_secrets.ini.example` to `ota_secrets.ini` (gitignored) and set
+   your own password (letters and digits only). Without one, OTA is disabled.
+2. Flash once over serial as described above. This also installs the
+   partition table with the two app slots OTA needs; saved WiFi and tuning
+   settings are kept.
+3. From then on, with the board awake and on the same network:
+
+   ```bash
+   pio run -e esp32cam_ota -t upload
+   ```
+
+Close the live camera view first, since the board can't respond to an update
+while it's streaming. In Battery mode, wake the board with the touch button
+and keep the web page open so it stays awake. An interrupted upload leaves
+the current firmware in place. To change the password, flash over serial.
+
 ### First boot - connecting it to WiFi
 
 Just like smart-catanv2, there's no hardcoded network. On boot the board
