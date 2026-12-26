@@ -6,15 +6,19 @@
 #include "img_converters.h"
 #include <ArduinoJson.h>
 
-// The MJPEG stream blocks its handler for as long as the client stays
-// connected (it's one continuous response). The main `server` (port 80,
-// from wifi_manager.h) is a synchronous, one-request-at-a-time
-// WebServer, so if streaming shared that port, the moment a browser
-// opened the stream nothing else - not "/", not "/read", not
-// "/wifi/scan" - could be served until the stream closed. Espressif's own
-// CameraWebServer example avoids exactly this by giving the stream its
-// own server on a separate port; same fix here.
+// The MJPEG stream is one endless response, so it gets its own server and is
+// sent a frame at a time from webServerLoop(). A handler that looped until
+// the viewer left would block everything else in loop(): the main server,
+// roll detection and WiFi updates.
 static WebServer streamServer(81);
+static WiFiClient streamClient; // the current viewer, if any
+static uint32_t lastStreamFrameMs = 0;
+
+// ~4fps, deliberately conservative - the camera and WiFi share this chip, and
+// pulling frames much faster caused camera VSYNC sync errors whenever
+// something else also needed the radio. A framing/focus check doesn't need to
+// be smooth.
+static const uint32_t STREAM_INTERVAL_MS = 250;
 
 static void handleIndex()
 {
@@ -22,46 +26,45 @@ static void handleIndex()
   server.send_P(200, "text/html", INDEX_HTML);
 }
 
-// Standard ESP32-CAM MJPEG stream: blocks inside this handler for as long
-// as the client stays connected, sending one JPEG-encoded frame after
-// another. The camera itself stays in grayscale mode (best for the pip
-// pipeline) - frame2jpg() converts each captured frame on the fly, so
-// streaming and detection share the same capture path/settings.
+// Starts the stream; streamLoop() sends the frames. One viewer at a time - a
+// new one replaces the old.
 static void handleStream()
 {
-  WiFiClient client = streamServer.client();
-  streamServer.sendContent("HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n");
+  streamClient.stop();
+  streamClient = streamServer.client(); // keeps the connection open after this handler returns
+  streamClient.print("HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n");
+}
 
-  while (client.connected())
-  {
-    camera_fb_t *fb = esp_camera_fb_get();
-    if (!fb)
-    {
-      delay(50);
-      continue;
-    }
+bool webStreamActive()
+{
+  return streamClient.connected();
+}
 
-    uint8_t *jpgBuf = nullptr;
-    size_t jpgLen = 0;
-    bool ok = frame2jpg(fb, 80, &jpgBuf, &jpgLen);
-    esp_camera_fb_return(fb);
-    if (!ok)
-      continue;
+// Sends the next frame when it's due. The camera stays in grayscale mode
+// (best for the pip pipeline); frame2jpg() converts each frame on the fly.
+static void streamLoop()
+{
+  if (millis() - lastStreamFrameMs < STREAM_INTERVAL_MS || !webStreamActive())
+    return;
+  lastStreamFrameMs = millis();
 
-    streamServer.sendContent("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " + String(jpgLen) + "\r\n\r\n");
-    client.write(jpgBuf, jpgLen);
-    streamServer.sendContent("\r\n");
-    free(jpgBuf);
+  camera_fb_t *fb = esp_camera_fb_get();
+  if (!fb)
+    return;
+  uint8_t *jpgBuf = nullptr;
+  size_t jpgLen = 0;
+  bool ok = frame2jpg(fb, 80, &jpgBuf, &jpgLen);
+  esp_camera_fb_return(fb);
+  if (!ok)
+    return;
 
-    if (!client.connected())
-      break;
-    // ~4fps cap, deliberately conservative - this ESP32 shares one radio
-    // and camera bus between WiFi and the sensor, and pulling frames much
-    // faster than this was enough to cause camera VSYNC sync errors when
-    // anything else (a scan, a /read) also needed the radio at the same
-    // time. A live framing/focus check doesn't need to be smooth.
-    delay(250);
-  }
+  streamClient.printf("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n", (unsigned)jpgLen);
+  size_t sent = streamClient.write(jpgBuf, jpgLen);
+  streamClient.print("\r\n");
+  free(jpgBuf);
+
+  if (sent != jpgLen)
+    streamClient.stop(); // viewer is gone or stalled - drop it rather than block loop() again next frame
 }
 
 static void handleRead()
@@ -121,6 +124,24 @@ static void handleLatest()
   server.send(200, "application/json", response);
 }
 
+// The photo behind the last reading, so the page can show what was read
+// without needing the live stream.
+static void handlePhoto()
+{
+  uint8_t *jpg = nullptr;
+  size_t len = 0;
+  if (!encodeLastFrame(&jpg, &len))
+  {
+    server.send(404, "text/plain", "No photo yet");
+    return;
+  }
+  server.sendHeader("Cache-Control", "no-store");
+  server.setContentLength(len);
+  server.send(200, "image/jpeg", "");
+  server.client().write(jpg, len);
+  free(jpg);
+}
+
 static void handleAutoDetect()
 {
   if (server.hasArg("enabled"))
@@ -147,6 +168,7 @@ static void handleTuning()
     doc["adaptiveRadius"] = DieReaderConfig::adaptiveRadius;
     doc["minBlobArea"] = DieReaderConfig::minBlobArea;
     doc["maxBlobArea"] = DieReaderConfig::maxBlobArea;
+    doc["dieSize"] = DieReaderConfig::dieSize;
     doc["ledBrightness"] = ledBrightness;
     doc["apiEndpoint"] = apiEndpoint;
     doc["batteryMode"] = batteryModeEnabled;
@@ -178,6 +200,11 @@ static void handleTuning()
   if (server.hasArg("maxBlobArea"))
   {
     DieReaderConfig::maxBlobArea = (uint16_t)constrain(server.arg("maxBlobArea").toInt(), 1, 10000);
+    changed = true;
+  }
+  if (server.hasArg("dieSize"))
+  {
+    DieReaderConfig::dieSize = (uint8_t)constrain(server.arg("dieSize").toInt(), 10, 200);
     changed = true;
   }
   if (server.hasArg("exposure"))
@@ -220,6 +247,7 @@ static void handleTuning()
   doc["adaptiveRadius"] = DieReaderConfig::adaptiveRadius;
   doc["minBlobArea"] = DieReaderConfig::minBlobArea;
   doc["maxBlobArea"] = DieReaderConfig::maxBlobArea;
+  doc["dieSize"] = DieReaderConfig::dieSize;
   doc["ledBrightness"] = ledBrightness;
   doc["apiEndpoint"] = apiEndpoint;
   doc["batteryMode"] = batteryModeEnabled;
@@ -237,6 +265,7 @@ void webServerSetup()
   server.on("/", HTTP_GET, handleIndex);
   server.on("/read", HTTP_GET, handleRead);
   server.on("/latest", HTTP_GET, handleLatest);
+  server.on("/photo", HTTP_GET, handlePhoto);
   server.on("/autodetect", HTTP_GET, handleAutoDetect);
   server.on("/tuning", HTTP_GET, handleTuning);
   streamServer.on("/stream", HTTP_GET, handleStream);
@@ -251,4 +280,5 @@ void webServerSetup()
 void webServerLoop()
 {
   streamServer.handleClient();
+  streamLoop();
 }

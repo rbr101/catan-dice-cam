@@ -14,6 +14,7 @@
 
 #include <Arduino.h>
 #include "esp_camera.h"
+#include "img_converters.h"
 #include "camera_pins.h"
 #include "die_reader.h"
 #include "dice_capture.h"
@@ -117,7 +118,8 @@ static void loadTuningConfig()
   DieReaderConfig::adaptiveRadius = tuningPrefs.getUChar("radius", DieReaderConfig::adaptiveRadius);
   DieReaderConfig::minBlobArea = tuningPrefs.getUShort("minArea", DieReaderConfig::minBlobArea);
   DieReaderConfig::maxBlobArea = tuningPrefs.getUShort("maxArea", DieReaderConfig::maxBlobArea);
-  int exposure = tuningPrefs.getInt("exposure", 15);
+  DieReaderConfig::dieSize = tuningPrefs.getUChar("dieSize", DieReaderConfig::dieSize);
+  int exposure = tuningPrefs.getInt("exposure", 20);
   // Only records the brightness here - deliberately NOT applied yet (no
   // ledcWrite) via setLedBrightness(). The LED turning on is the visible
   // signal that the board is actually ready to detect, so it's held off
@@ -143,7 +145,8 @@ void saveTuningConfig()
   tuningPrefs.putUChar("radius", DieReaderConfig::adaptiveRadius);
   tuningPrefs.putUShort("minArea", DieReaderConfig::minBlobArea);
   tuningPrefs.putUShort("maxArea", DieReaderConfig::maxBlobArea);
-  tuningPrefs.putInt("exposure", sensor ? sensor->status.aec_value : 15);
+  tuningPrefs.putUChar("dieSize", DieReaderConfig::dieSize);
+  tuningPrefs.putInt("exposure", sensor ? sensor->status.aec_value : 20);
   tuningPrefs.putString("apiEndpoint", apiEndpoint);
   tuningPrefs.putUChar("ledBrightness", ledBrightness);
   tuningPrefs.putUShort("watchMs", watchIntervalMs);
@@ -152,27 +155,22 @@ void saveTuningConfig()
   tuningPrefs.end();
 }
 
-// Restores the detection-tuning fields shown in the web UI's Tuning panel
-// (adaptiveOffset/adaptiveRadius/minBlobArea/maxBlobArea/exposure/
-// ledBrightness/apiEndpoint/watchIntervalMs) to their compiled-in
+// Restores the fields in the web UI's Tuning panel to their compiled-in
 // defaults and persists that - called from handleTuning()'s
-// GET /tuning?reset=1 (web_server.cpp). Deliberately leaves Samples,
-// Battery mode and Auto-detect alone - those live on the main page with
-// their own controls, not in this panel. NOTE: these literals must stay
-// in sync with DieReaderConfig's initializers (die_reader.cpp) and this
-// file's own global initializers above.
+// GET /tuning?reset=1 (web_server.cpp). Leaves the Setup panel's settings
+// (API endpoint, check interval, LED) and the main page's alone. NOTE: these
+// literals must stay in sync with DieReaderConfig's initializers
+// (die_reader.cpp) and the exposure default in loadTuningConfig().
 void resetTuningToDefaults()
 {
-  DieReaderConfig::adaptiveOffset = 30;
-  DieReaderConfig::adaptiveRadius = 4;
-  DieReaderConfig::minBlobArea = 15;
-  DieReaderConfig::maxBlobArea = 600;
+  DieReaderConfig::adaptiveOffset = 20;
+  DieReaderConfig::adaptiveRadius = 6;
+  DieReaderConfig::minBlobArea = 20;
+  DieReaderConfig::maxBlobArea = 500;
+  DieReaderConfig::dieSize = 41;
   sensor_t *sensor = esp_camera_sensor_get();
   if (sensor)
-    sensor->set_aec_value(sensor, 15);
-  setLedBrightness(255);
-  apiEndpoint = "http://smartcatan.local/setDice?dice1=6&dice2=2";
-  watchIntervalMs = 1000;
+    sensor->set_aec_value(sensor, 20);
   saveTuningConfig();
 }
 
@@ -307,44 +305,49 @@ TwoDiceReading captureAndRead()
   return reading;
 }
 
-// One round of `samples` captures, majority-voted. Broken out from
-// readDiceVoted() below so a non-unanimous result (e.g. 1/3 agreed) can
-// trigger a fresh round instead of being trusted as-is.
-static TwoDiceReading voteOnce(int samples)
+// Reads both dice from several captures and only returns a valid result when
+// they agree. A single capture can misread (a reflection, a die still
+// settling), so this runs rounds of `samples` captures:
+//  - a round where every capture agrees is trusted immediately;
+//  - otherwise, after MAX_ROUNDS, the most common result over all captures
+//    is trusted only if at least 2/3 of them agree on it.
+// Anything less comes back with valid=false, so a guess is never reported to
+// apiEndpoint. Votes are on the (die1,die2) pair as a unit: agreement on just
+// one die isn't good enough.
+//
+// The flash LED is left on permanently (see setup()) rather than toggled
+// here, so these captures match the roll-watcher's and need no settle delay.
+TwoDiceReading readDiceVoted(int samples)
 {
-  // The flash LED is left on permanently (see setup()) rather than toggled
-  // here - flipping it on/off per read meant the roll-watcher's motion
-  // frames (ambient light) and the actual pip-reading frames (LED light)
-  // never matched, and every read paid a settle delay for the sensor's
-  // fixed exposure to catch up with the sudden light change. Constant
-  // lighting is simpler and faster.
+  const int MAX_ROUNDS = 5;
+  uint8_t votes[67] = {0}; // keyed as die1*10+die2, over all rounds
+  uint8_t captures = 0;
+  TwoDiceReading last = {};
 
-  // Votes on the (die1,die2) pair as a unit, keyed as die1*10+die2 (both
-  // 1-6, so this fits comfortably in 0..66) - a sample where either die
-  // was misread won't match the majority pair, which is what we want:
-  // partial agreement on just one die isn't good enough to trust the read.
-  uint8_t votes[67] = {0};
-  TwoDiceReading lastValid = {};
-  bool anyValid = false;
-
-  for (int i = 0; i < samples; i++)
+  for (int round = 0; round < MAX_ROUNDS; round++)
   {
-    TwoDiceReading r = captureAndRead();
-    if (r.valid)
+    uint8_t roundKey = 0;
+    bool unanimous = true;
+    for (int i = 0; i < samples; i++)
     {
-      votes[r.die1.pipCount * 10 + r.die2.pipCount]++;
-      lastValid = r;
-      anyValid = true;
+      if (captures > 0)
+        delay(50); // small gap so each capture is a genuinely fresh frame, not the same one twice
+      last = captureAndRead();
+      captures++;
+      uint8_t key = last.valid ? last.die1.pipCount * 10 + last.die2.pipCount : 0;
+      if (key != 0)
+        votes[key]++;
+      if (i == 0)
+        roundKey = key;
+      if (key == 0 || key != roundKey)
+        unanimous = false;
     }
-    if (i < samples - 1)
-      delay(50); // small gap so each capture is a genuinely fresh frame, not the same one twice
-  }
-
-  if (!anyValid)
-  {
-    TwoDiceReading empty = {};
-    empty.samples = (uint8_t)samples;
-    return empty;
+    if (unanimous)
+    {
+      last.samples = (uint8_t)samples;
+      last.agreeingSamples = (uint8_t)samples;
+      return last;
+    }
   }
 
   uint8_t bestKey = 0, bestVotes = 0;
@@ -357,46 +360,27 @@ static TwoDiceReading voteOnce(int samples)
     }
   }
 
-  TwoDiceReading result = lastValid; // carries over threshold/blobs from the last sample, for debugging
-  result.valid = true;
-  result.die1.valid = true;
-  result.die1.pipCount = bestKey / 10;
-  result.die2.valid = true;
-  result.die2.pipCount = bestKey % 10;
-  result.samples = (uint8_t)samples;
+  TwoDiceReading result = last; // carries over blobs etc. from the last capture, for debugging
+  result.samples = captures;
   result.agreeingSamples = bestVotes;
+  result.valid = bestVotes * 3 >= captures * 2;
+  if (bestVotes > 0)
+  {
+    result.die1 = {true, (uint8_t)(bestKey / 10)};
+    result.die2 = {true, (uint8_t)(bestKey % 10)};
+  }
   return result;
 }
 
-// A round that isn't unanimous (agreeingSamples < samples, e.g. "1/3
-// agreed") means at least one capture in that round disagreed with the
-// rest - not trustworthy enough to act on, so run another full round
-// instead of returning it. Capped rather than looping forever, so a
-// genuinely hard-to-read scene (bad angle, glare) still returns its best
-// attempt rather than hanging the caller indefinitely.
-TwoDiceReading readDiceVoted(int samples)
+bool encodeLastFrame(uint8_t **jpg, size_t *len)
 {
-  const int MAX_ROUNDS = 5;
-  TwoDiceReading best = {};
-  bool anyValid = false;
-
-  for (int round = 0; round < MAX_ROUNDS; round++)
-  {
-    TwoDiceReading result = voteOnce(samples);
-    if (result.valid)
-    {
-      best = result;
-      anyValid = true;
-      if (result.agreeingSamples >= result.samples)
-        return result; // unanimous - trust it immediately, no need for another round
-    }
-  }
-
-  return anyValid ? best : TwoDiceReading{};
+  return lastFullFrame && fmt2jpg(lastFullFrame, (size_t)lastFullW * lastFullH, lastFullW, lastFullH,
+                                  PIXFORMAT_GRAYSCALE, 80, jpg, len);
 }
 
 TwoDiceReading lastAutoReading = {};
 uint32_t autoReadingSeq = 0;
+static TwoDiceReading lastValidReading = {}; // last one reported to apiEndpoint
 bool rollWatchEnabled = true;
 
 // Replaces the value of a `key=` query parameter in a URL string with a
@@ -453,7 +437,7 @@ static String buildDiceUrl(const String &endpoint, uint8_t die1, uint8_t die2)
   return url;
 }
 
-// Reports a completed reading to apiEndpoint (see the web Tuning panel) -
+// Reports a completed reading to apiEndpoint (see the web Setup panel) -
 // e.g. smart-catanv2's /setDice endpoint, which drives its own TFT dice
 // display and LED board from these values. Blocking (a plain GET), but
 // capped with a short timeout so an unreachable endpoint can't stall the
@@ -481,29 +465,61 @@ void publishReading(const TwoDiceReading &r)
 {
   lastAutoReading = r;
   autoReadingSeq++;
-  if (r.valid)
-    postDiceResult(r.die1.pipCount, r.die2.pipCount);
+  if (!r.valid)
+    return;
+  lastValidReading = r;
+  postDiceResult(r.die1.pipCount, r.die2.pipCount);
 }
 
-// Roll detection: watches consecutive ROI frames for a burst of change
-// (the dice being picked up/thrown) followed by several quiet checks in a
-// row (they've landed and stopped moving), then automatically runs the
-// same voted read a manual button press would. Deliberately a plain
-// frame-difference check rather than a second copy of the pip pipeline -
-// cheap enough to poll a couple of times a second without adding much to
-// the camera/WiFi contention the streaming code above already has to
-// manage.
+// Roll detection: watches consecutive ROI frames for change (the dice being
+// picked up/thrown) followed by several quiet checks in a row (they've
+// landed and stopped moving), then automatically runs the same voted read a
+// manual button press would. Deliberately a plain frame-difference check
+// rather than a second copy of the pip pipeline - cheap enough to run a few
+// times a second.
 namespace RollWatch
 {
   enum State { IDLE, MOTION };
   static State state = IDLE;
-  static uint8_t *prevRoi = nullptr;
-  static uint16_t prevRoiW = 0, prevRoiH = 0;
+  static uint8_t *prevRoi = nullptr; // ROI at the previous check
+  static size_t roiSize = 0;
   static uint32_t lastCheckMs = 0;
   static uint8_t stillStreak = 0;
 
   const uint8_t PIXEL_DELTA_THRESHOLD = 25; // per-pixel gray delta to count as "changed"
   const uint8_t REQUIRED_STILL_CHECKS = 2;  // consecutive quiet checks before trusting the dice have settled
+  // Motion = more than 1/400th of the ROI changed (165 px at 300x220). White
+  // dice on a light tray barely stand out: measured on real frames, one die
+  // appearing changes as few as ~290 px, while a still scene changes < 5.
+  const uint16_t MOTION_ROI_DIVISOR = 400;
+
+  static bool differs(const uint8_t *a, const uint8_t *b, size_t size)
+  {
+    uint32_t changed = 0;
+    for (size_t i = 0; i < size; i++)
+      if (abs((int)a[i] - b[i]) > PIXEL_DELTA_THRESHOLD)
+        changed++;
+    return changed > size / MOTION_ROI_DIVISOR;
+  }
+
+  // Whether two readings show the same dice lying in the same place: a hand
+  // or shadow passing by triggers a re-read, but isn't a new roll. Compares
+  // pip positions, which unlike raw pixels don't change with the light.
+  static bool sameRoll(const TwoDiceReading &a, const TwoDiceReading &b)
+  {
+    if (!a.valid || !b.valid || a.die1.pipCount != b.die1.pipCount || a.die2.pipCount != b.die2.pipCount)
+      return false;
+    const int MAX_SHIFT = 3; // pixels
+    uint8_t matches = 0;
+    for (uint8_t i = 0; i < a.blobsFound; i++)
+      for (uint8_t j = 0; j < b.blobsFound; j++)
+        if (abs((int)a.blobs[i].x - b.blobs[j].x) <= MAX_SHIFT && abs((int)a.blobs[i].y - b.blobs[j].y) <= MAX_SHIFT)
+        {
+          matches++;
+          break;
+        }
+    return matches >= a.die1.pipCount + a.die2.pipCount; // blobs can also include pips on the side of a die
+  }
 }
 
 void rollWatchLoop()
@@ -527,41 +543,32 @@ void rollWatchLoop()
     rw = fb->width - roiX;
   if (roiY + rh > fb->height)
     rh = fb->height - roiY;
+  size_t size = (size_t)rw * rh;
 
-  if (prevRoi == nullptr || prevRoiW != rw || prevRoiH != rh)
+  static uint8_t *curRoi = nullptr;
+  bool firstFrame = (roiSize != size);
+  if (firstFrame)
   {
+    heap_caps_free(curRoi);
     heap_caps_free(prevRoi);
-    prevRoi = (uint8_t *)heap_caps_malloc((size_t)rw * rh, MALLOC_CAP_SPIRAM);
-    prevRoiW = rw;
-    prevRoiH = rh;
-    // First frame after (re)seeding the baseline - nothing to compare
-    // against yet, just capture it and wait for the next check.
-    if (prevRoi)
-      for (uint16_t row = 0; row < rh; row++)
-        memcpy(prevRoi + (size_t)row * rw, fb->buf + (size_t)(roiY + row) * fb->width + roiX, rw);
+    curRoi = (uint8_t *)heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
+    prevRoi = (uint8_t *)heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
+    roiSize = (curRoi && prevRoi) ? size : 0; // 0 = retry next time
+  }
+  if (roiSize == 0)
+  {
     esp_camera_fb_return(fb);
     return;
   }
 
-  uint32_t changed = 0;
   for (uint16_t row = 0; row < rh; row++)
-  {
-    const uint8_t *cur = fb->buf + (size_t)(roiY + row) * fb->width + roiX;
-    uint8_t *prev = prevRoi + (size_t)row * rw;
-    for (uint16_t col = 0; col < rw; col++)
-    {
-      int delta = (int)cur[col] - prev[col];
-      if (delta < 0)
-        delta = -delta;
-      if (delta > PIXEL_DELTA_THRESHOLD)
-        changed++;
-      prev[col] = cur[col]; // rolling baseline - compares each check to the previous one, not a fixed reference
-    }
-  }
+    memcpy(curRoi + (size_t)row * rw, fb->buf + (size_t)(roiY + row) * fb->width + roiX, rw);
   esp_camera_fb_return(fb);
 
-  uint32_t totalPixels = (uint32_t)rw * rh;
-  bool motionNow = changed > totalPixels / 50; // >2% of the ROI changed between checks
+  bool motionNow = !firstFrame && differs(curRoi, prevRoi, size);
+  std::swap(curRoi, prevRoi); // rolling baseline - prevRoi is now this frame
+  if (firstFrame)
+    return; // nothing to compare against yet
 
   if (motionNow)
   {
@@ -577,19 +584,18 @@ void rollWatchLoop()
   if (stillStreak < REQUIRED_STILL_CHECKS)
     return;
 
-  Serial.println("Roll detected settling - auto-reading dice...");
-  TwoDiceReading reading = readDiceVoted(readSamples); // same sample count as a manual read, so "Samples" on the web page controls both consistently
-  publishReading(reading);
-  printReading(reading);
-
   state = IDLE;
   stillStreak = 0;
-  // The voted read just cycled the flash LED and took several captures of
-  // its own - treat the frame right after it as a fresh baseline instead
-  // of diffing against the pre-read frame, so that light change doesn't
-  // immediately register as new motion and re-trigger.
-  heap_caps_free(prevRoi);
-  prevRoi = nullptr;
+
+  Serial.println("Roll detected settling - auto-reading dice...");
+  TwoDiceReading reading = readDiceVoted(readSamples); // same sample count as a manual read, so "Samples" on the web page controls both consistently
+  printReading(reading);
+  if (sameRoll(reading, lastValidReading))
+    Serial.println("Same dice in the same place - not reporting this roll again");
+  else
+    publishReading(reading);
+  // prevRoi deliberately stays the pre-read frame, so dice picked up during
+  // the read still register as motion on the next check.
 }
 
 // Battery mode: rather than watching continuously forever, go back to deep
@@ -644,7 +650,7 @@ void batteryModeLoop()
 
   bool gotNewReading = (autoReadingSeq != baselineSeq) && lastAutoReading.valid;
   bool idleTimedOut = (millis() - lastActivityMs) > IDLE_TIMEOUT_MS;
-  if (!gotNewReading && !idleTimedOut)
+  if ((!gotNewReading && !idleTimedOut) || webStreamActive()) // don't cut off someone watching the camera
     return;
 
   Serial.println(gotNewReading
@@ -816,6 +822,7 @@ void loop()
                      pipsAreDark ? "true" : "false", minBlobArea, maxBlobArea);
       Serial.printf("adaptiveRadius=%u  adaptiveOffset=%u (change offset with 'aNNN', e.g. 'a15')\n",
                      adaptiveRadius, adaptiveOffset);
+      Serial.printf("dieSize=%u\n", dieSize);
       Serial.printf("ledBrightness=%u (change with 'lNNN', e.g. 'l180')\n", ledBrightness);
     }
     else if (c == 'c')

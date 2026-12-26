@@ -23,6 +23,10 @@ extern TwoDiceReading lastAutoReading;
 extern uint32_t autoReadingSeq;
 void publishReading(const TwoDiceReading &r);
 
+// JPEG-encodes the frame the last read was based on, for the web page. The
+// caller must free() *jpg. Returns false if nothing has been read yet.
+bool encodeLastFrame(uint8_t **jpg, size_t *len);
+
 // Watches the camera for a roll (motion, then the dice going still again)
 // and automatically runs a voted read when it sees one - call once per
 // loop() iteration; it schedules its own checks internally, so calling it
@@ -37,8 +41,8 @@ extern bool rollWatchEnabled;
 // any of them.
 void saveTuningConfig();
 
-// Restores adaptiveOffset/adaptiveRadius/minBlobArea/maxBlobArea/exposure/
-// ledBrightness/apiEndpoint/watchIntervalMs to their compiled-in defaults
+// Restores the detection settings in the web UI's Tuning panel to their
+// compiled-in defaults
 // and persists it - see resetTuningToDefaults() in main.cpp.
 void resetTuningToDefaults();
 

@@ -5,9 +5,9 @@
 // Pure image processing - doesn't touch the camera itself, so it's easy to
 // unit-test against a captured frame independently of the sensor.
 
-// Up to 2 dice x 6 pips, plus a little slack for a stray noise blob that
-// slipped past the shape filter.
-#define MAX_PIP_BLOBS 14
+// Up to 2 dice x 6 pips, plus slack for stray noise blobs and pips visible on
+// the side of a die near the edge of the frame.
+#define MAX_PIP_BLOBS 20
 
 struct DieBlob
 {
@@ -18,7 +18,7 @@ struct DieBlob
 // One die's worth of pips, after splitting the ROI's blobs by die.
 struct DieReading
 {
-  bool valid;       // false if this die's blob count didn't land in 1..6
+  bool valid;       // false if this die's blobs don't form a complete 1-6 face
   uint8_t pipCount; // 1-6 when valid
 };
 
@@ -70,6 +70,11 @@ namespace DieReaderConfig
   // the local average isn't itself dominated by the pip it's testing.
   extern uint8_t adaptiveRadius;
   extern uint8_t adaptiveOffset;
+
+  // Width of one die face in the camera image, in pixels. Used to tell one
+  // die from two: pips on one face are always closer together than the
+  // centers of two dice can be.
+  extern uint8_t dieSize;
 }
 
 // Builds the foreground/background pip mask for an already ROI-cropped

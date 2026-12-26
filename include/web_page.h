@@ -31,9 +31,9 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
 <body>
   <h1>Catan Dice Eye</h1>
   <img id="stream" src="" style="display:none">
-  <div id="streamPlaceholder" style="width:320px;max-width:100%;height:180px;margin:0 auto;background:#000;border:2px solid #333;border-radius:8px;color:#888;display:flex;align-items:center;justify-content:center;">Camera off</div>
+  <div id="streamPlaceholder" style="width:320px;max-width:100%;height:180px;margin:0 auto;background:#000;border:2px solid #333;border-radius:8px;color:#888;display:flex;align-items:center;justify-content:center;">No roll yet</div>
   <div class="row">
-    <button id="streamToggleBtn">Show camera</button>
+    <button id="streamToggleBtn">Show live camera</button>
   </div>
   <div class="row">
     <label for="samplesInput">Samples: </label>
@@ -55,7 +55,18 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
 
   <div id="setupModal" class="modal">
     <div class="modal-content">
-      <h2>WiFi Setup</h2>
+      <h2>Setup</h2>
+      <h3>Board</h3>
+      <label>API endpoint (every valid roll is sent here)</label>
+      <input type="text" id="apiEndpointInput" class="settings-input" placeholder="http://smartcatan.local/setDice?dice1=6&amp;dice2=2">
+      <label>Auto-detect check interval, ms (1000 = 1 fps; lower = faster but more camera load)</label>
+      <input type="number" id="watchIntervalInput" class="settings-input" min="100" max="10000">
+      <label>LED brightness (0-255)</label>
+      <input type="number" id="ledInput" class="settings-input" min="0" max="255">
+      <br><br>
+      <button id="saveSetupBtn">Save</button>
+      <span id="setupStatus"></span>
+      <h3>WiFi</h3>
       <div id="wifiCurrentStatus" class="status-box">Loading...</div>
       <p>Pick the network this board should connect to.</p>
       <button id="scanBtn">Scan Networks</button>
@@ -75,7 +86,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
   <div id="tuningModal" class="modal">
     <div class="modal-content">
       <h2>Detection Tuning</h2>
-      <p>Turn on the camera above to check the effect live. Changes apply immediately, no reflash needed.</p>
+      <p>Normally no need to change these. If the camera height changes, adjust the die size and pip areas; if the lighting changes, the exposure and offset.</p>
       <label>Adaptive offset (contrast needed to count as a pip, 0-255)</label>
       <input type="number" id="offsetInput" class="settings-input" min="0" max="255">
       <label>Adaptive radius (must stay smaller than a single die face, px)</label>
@@ -84,14 +95,10 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       <input type="number" id="minAreaInput" class="settings-input" min="1" max="10000">
       <label>Max pip area (px&sup2; - a candidate pip larger than this is rejected)</label>
       <input type="number" id="maxAreaInput" class="settings-input" min="1" max="10000">
+      <label>Die size (width of one die in the camera image, px)</label>
+      <input type="number" id="dieSizeInput" class="settings-input" min="10" max="200">
       <label>Exposure (0-1200)</label>
       <input type="number" id="exposureInput" class="settings-input" min="0" max="1200">
-      <label>LED brightness (0-255)</label>
-      <input type="number" id="ledInput" class="settings-input" min="0" max="255">
-      <label>API endpoint (every reading is POSTed here)</label>
-      <input type="text" id="apiEndpointInput" class="settings-input" placeholder="http://smartcatan.local/setDice?dice1=6&amp;dice2=2">
-      <label>Auto-detect check interval, ms (1000 = 1 fps; lower = faster but more camera load)</label>
-      <input type="number" id="watchIntervalInput" class="settings-input" min="100" max="10000">
       <br><br>
       <button id="applyTuningBtn">Apply</button>
       <button id="resetTuningBtn" style="background:#a53a3a">Reset to defaults</button>
@@ -102,31 +109,24 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
   </div>
 
 <script>
-// The MJPEG stream lives on its own server (port 81) so it can't block the
-// main page's other requests (scan/read/etc) - see web_server.cpp. Even
-// so, continuously pulling frames stresses the camera and WiFi radio
-// enough (they share the same chip) to cause sync errors when something
-// else is also going on - so the stream is opt-in, not auto-started, and
-// stopped again as soon as you hide it.
+// The MJPEG stream lives on its own server (port 81) - see web_server.cpp.
+// Pulling frames continuously stresses the camera and WiFi radio (they share
+// the same chip), so the stream is opt-in and stops when you hide it.
 const streamImg = document.getElementById('stream');
 const streamPlaceholder = document.getElementById('streamPlaceholder');
 const streamToggleBtn = document.getElementById('streamToggleBtn');
 const streamUrl = 'http://' + location.hostname + ':81/stream';
 let streamOn = false;
-streamToggleBtn.addEventListener('click', () => {
-  streamOn = !streamOn;
-  if (streamOn) {
-    streamImg.src = streamUrl;
-    streamImg.style.display = '';
-    streamPlaceholder.style.display = 'none';
-    streamToggleBtn.textContent = 'Hide camera';
-  } else {
-    streamImg.src = '';
-    streamImg.style.display = 'none';
-    streamPlaceholder.style.display = '';
-    streamToggleBtn.textContent = 'Show camera';
-  }
-});
+let photoSeq = 0; // reading whose photo to show while the live view is off; 0 = none yet
+
+function updateView() {
+  const src = streamOn ? streamUrl : (photoSeq > 0 ? '/photo?seq=' + photoSeq : '');
+  streamImg.src = src;
+  streamImg.style.display = src ? '' : 'none';
+  streamPlaceholder.style.display = src ? 'none' : 'flex';
+  streamToggleBtn.textContent = streamOn ? 'Hide live camera' : 'Show live camera';
+}
+streamToggleBtn.addEventListener('click', () => { streamOn = !streamOn; updateView(); });
 
 const readBtn = document.getElementById('readBtn');
 const readResult = document.getElementById('readResult');
@@ -138,6 +138,9 @@ function applyReading(data) {
   if (data.valid) {
     readResult.textContent = data.die1PipCount + ' + ' + data.die2PipCount + ' = ' + data.total +
       ' (' + data.agreeingSamples + '/' + data.samples + ' agreed)';
+  } else if (data.die1Valid && data.die2Valid) {
+    readResult.textContent = 'Not sure: ' + data.die1PipCount + ' + ' + data.die2PipCount +
+      ' (only ' + data.agreeingSamples + '/' + data.samples + ' agreed, not sent)';
   } else {
     const d1 = data.die1Valid ? data.die1PipCount : '?';
     const d2 = data.die2Valid ? data.die2PipCount : '?';
@@ -206,6 +209,8 @@ function pollLatest() {
     if (data.seq !== lastSeq) {
       lastSeq = data.seq;
       if (data.seq > 0) applyReading(data);
+      photoSeq = data.seq;
+      if (!streamOn) updateView();
     }
   }).catch(() => {});
 }
@@ -236,6 +241,34 @@ function loadWifiStatus() {
   }).catch(() => { wifiCurrentStatus.textContent = 'Error loading status.'; });
 }
 
+const apiEndpointInput = document.getElementById('apiEndpointInput');
+const watchIntervalInput = document.getElementById('watchIntervalInput');
+const ledInput = document.getElementById('ledInput');
+const setupStatus = document.getElementById('setupStatus');
+
+function applyBoardSettings(data) {
+  apiEndpointInput.value = data.apiEndpoint;
+  watchIntervalInput.value = data.watchIntervalMs;
+  ledInput.value = data.ledBrightness;
+}
+function loadBoardSettings() {
+  setupStatus.textContent = '';
+  fetch('/tuning').then(r => r.json()).then(applyBoardSettings)
+    .catch(() => { setupStatus.textContent = 'Error loading current values.'; });
+}
+document.getElementById('saveSetupBtn').addEventListener('click', () => {
+  const params = new URLSearchParams({
+    apiEndpoint: apiEndpointInput.value.trim(),
+    watchIntervalMs: watchIntervalInput.value,
+    ledBrightness: ledInput.value
+  });
+  setupStatus.textContent = 'Saving...';
+  fetch('/tuning?' + params.toString()).then(r => r.json()).then(data => {
+    applyBoardSettings(data);
+    setupStatus.textContent = 'Saved.';
+  }).catch(() => { setupStatus.textContent = 'Error saving.'; });
+});
+
 function scanNetworks() {
   networksList.innerHTML = '<li>Scanning...</li>';
   fetch('/wifi/scan').then(r => r.json()).then(networks => {
@@ -253,6 +286,7 @@ function scanNetworks() {
 
 document.getElementById('setupBtn').addEventListener('click', () => {
   setupModal.style.display = 'block';
+  loadBoardSettings();
   loadWifiStatus();
   scanNetworks();
 });
@@ -281,10 +315,8 @@ const offsetInput = document.getElementById('offsetInput');
 const radiusInput = document.getElementById('radiusInput');
 const minAreaInput = document.getElementById('minAreaInput');
 const maxAreaInput = document.getElementById('maxAreaInput');
+const dieSizeInput = document.getElementById('dieSizeInput');
 const exposureInput = document.getElementById('exposureInput');
-const ledInput = document.getElementById('ledInput');
-const apiEndpointInput = document.getElementById('apiEndpointInput');
-const watchIntervalInput = document.getElementById('watchIntervalInput');
 const tuningStatus = document.getElementById('tuningStatus');
 
 function applyTuningValues(data) {
@@ -292,10 +324,8 @@ function applyTuningValues(data) {
   radiusInput.value = data.adaptiveRadius;
   minAreaInput.value = data.minBlobArea;
   maxAreaInput.value = data.maxBlobArea;
+  dieSizeInput.value = data.dieSize;
   exposureInput.value = data.exposure;
-  ledInput.value = data.ledBrightness;
-  apiEndpointInput.value = data.apiEndpoint;
-  watchIntervalInput.value = data.watchIntervalMs;
 }
 
 function loadTuning() {
@@ -315,10 +345,8 @@ document.getElementById('applyTuningBtn').addEventListener('click', () => {
     adaptiveRadius: radiusInput.value,
     minBlobArea: minAreaInput.value,
     maxBlobArea: maxAreaInput.value,
-    exposure: exposureInput.value,
-    ledBrightness: ledInput.value,
-    apiEndpoint: apiEndpointInput.value,
-    watchIntervalMs: watchIntervalInput.value
+    dieSize: dieSizeInput.value,
+    exposure: exposureInput.value
   });
   tuningStatus.textContent = 'Applying...';
   fetch('/tuning?' + params.toString()).then(r => r.json()).then(data => {
