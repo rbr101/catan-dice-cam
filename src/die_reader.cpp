@@ -1,5 +1,6 @@
 #include "die_reader.h"
 #include <esp_heap_caps.h>
+#include <math.h>
 #include <string.h>
 
 namespace DieReaderConfig
@@ -8,8 +9,8 @@ namespace DieReaderConfig
   // with the 'f' serial command (full-frame view with the ROI outlined).
   uint16_t roiX = 10, roiY = 10, roiW = 300, roiH = 220;
   bool pipsAreDark = true;
-  uint16_t minBlobArea = 15;
-  uint16_t maxBlobArea = 600;
+  uint16_t minBlobArea = 20;
+  uint16_t maxBlobArea = 500;
   // Shape filtering, matching the technique in
   // https://github.com/0015/ESP32-OpenCV-Projects/blob/main/dice_dice/README.md:
   // pips are round, so reject blobs that are stretched-out or don't fill
@@ -27,8 +28,10 @@ namespace DieReaderConfig
   // changes. These are just the first-boot values: whatever's actually
   // been tuned in is persisted to flash and reloaded over these on every
   // boot - see loadTuningConfig() in main.cpp.
-  uint8_t adaptiveRadius = 4;
-  uint8_t adaptiveOffset = 30;
+  uint8_t adaptiveRadius = 6;
+  uint8_t adaptiveOffset = 20;
+
+  uint8_t dieSize = 41;
 }
 
 using namespace DieReaderConfig;
@@ -290,6 +293,110 @@ static void splitIntoTwoDice(const DieBlob *blobs, uint8_t count, uint8_t (&assi
   }
 }
 
+static float pipDistance(const DieBlob &a, const DieBlob &b)
+{
+  float dx = (float)a.x - b.x, dy = (float)a.y - b.y;
+  return sqrtf(dx * dx + dy * dy);
+}
+
+static float maxPipDistance(const DieBlob *pips, uint8_t count)
+{
+  float longest = 0;
+  for (uint8_t i = 0; i < count; i++)
+    for (uint8_t j = i + 1; j < count; j++)
+      longest = max(longest, pipDistance(pips[i], pips[j]));
+  return longest;
+}
+
+// Whether all pips fit on a single die face. The farthest-apart pips on one
+// face (opposite corners) are about 0.78 die widths apart, while two dice
+// always have a pair at least a full die width apart, even when touching.
+static bool fitOnOneFace(const DieBlob *pips, uint8_t count)
+{
+  return maxPipDistance(pips, count) <= dieSize * 0.88f;
+}
+
+// Whether these blobs could be one die's complete face: 1-6 pips that fit on
+// one face, are point-symmetric around their center, and - for 2 and up -
+// include two opposite corners, as every real face does. Catches most cases
+// of a missed pip or a stray blob.
+static bool isPlausibleFace(const DieBlob *pips, uint8_t count)
+{
+  if (count < 1 || count > 6 || !fitOnOneFace(pips, count))
+    return false;
+  if (count >= 2 && maxPipDistance(pips, count) < dieSize * 0.66f)
+    return false;
+
+  float cx = 0, cy = 0;
+  for (uint8_t i = 0; i < count; i++)
+  {
+    cx += (float)pips[i].x / count;
+    cy += (float)pips[i].y / count;
+  }
+  const float tolerance = dieSize * 0.12f;
+  for (uint8_t i = 0; i < count; i++)
+  {
+    bool mirrored = false;
+    for (uint8_t j = 0; j < count && !mirrored; j++)
+    {
+      float dx = 2 * cx - pips[i].x - pips[j].x, dy = 2 * cy - pips[i].y - pips[j].y;
+      mirrored = dx * dx + dy * dy <= tolerance * tolerance;
+    }
+    if (!mirrored)
+      return false;
+  }
+  return true;
+}
+
+static DieBlob centerOf(const DieBlob *pips, uint8_t count)
+{
+  uint32_t x = 0, y = 0;
+  for (uint8_t i = 0; i < count; i++)
+  {
+    x += pips[i].x;
+    y += pips[i].y;
+  }
+  return {(uint16_t)(x / count), (uint16_t)(y / count), 0};
+}
+
+// Counts the pips on a die's top face. Away from the middle of the frame the
+// camera also sees pips on the side of a die, so if the blobs don't form a
+// face as they are, this looks for the fewest (up to 3) that can be left out
+// to get one. Only blobs beyond the edge of that face may be left out - an
+// incomplete face must stay invalid, not turn into a smaller number.
+static DieReading readFace(const DieBlob *pips, uint8_t count)
+{
+  if (isPlausibleFace(pips, count))
+    return {true, count};
+  if (count > 9)
+    return {false, count};
+
+  for (uint8_t drop = 1; drop <= 3 && drop < count; drop++)
+  {
+    for (uint16_t dropMask = 1; dropMask < (1u << count); dropMask++)
+    {
+      if (__builtin_popcount(dropMask) != drop)
+        continue;
+      DieBlob face[9];
+      uint8_t faceCount = 0;
+      for (uint8_t i = 0; i < count; i++)
+        if (!(dropMask & (1u << i)))
+          face[faceCount++] = pips[i];
+      if (!isPlausibleFace(face, faceCount))
+        continue;
+
+      DieBlob center = centerOf(face, faceCount);
+      bool allOutside = true;
+      for (uint8_t i = 0; i < count; i++)
+        if ((dropMask & (1u << i)) && pipDistance(pips[i], center) < dieSize * 0.55f)
+          allOutside = false;
+      if (allOutside)
+        return {true, faceCount};
+    }
+  }
+  return {false, count};
+}
+
 // Two-pass connected-component labeling (4-connectivity) with union-find,
 // over just the ROI, followed by a 2-way spatial split so each die's pips
 // are counted separately. Runs entirely on PSRAM-backed scratch buffers so
@@ -478,21 +585,33 @@ TwoDiceReading readTwoDiceFromGrayscale(const uint8_t *pixels, uint16_t width, u
   memcpy(result.blobs, accepted, sizeof(DieBlob) * acceptedCount);
 
   uint8_t assignment[MAX_PIP_BLOBS] = {0};
-  splitIntoTwoDice(accepted, acceptedCount, assignment);
+  // Only one die in view: leave everything on die1 rather than splitting its
+  // pips into two dice that aren't there.
+  if (!fitOnOneFace(accepted, acceptedCount))
+    splitIntoTwoDice(accepted, acceptedCount, assignment);
 
+  DieBlob pips1[MAX_PIP_BLOBS], pips2[MAX_PIP_BLOBS];
   uint8_t count1 = 0, count2 = 0;
   for (uint8_t i = 0; i < acceptedCount; i++)
   {
     if (assignment[i] == 0)
-      count1++;
+      pips1[count1++] = accepted[i];
     else
-      count2++;
+      pips2[count2++] = accepted[i];
   }
 
-  result.die1.pipCount = count1;
-  result.die1.valid = count1 >= 1 && count1 <= 6;
-  result.die2.pipCount = count2;
-  result.die2.valid = count2 >= 1 && count2 <= 6;
+  // Two dice can't be closer together than one die width - this is a single
+  // die with pips visible on its side.
+  if (count1 > 0 && count2 > 0 &&
+      pipDistance(centerOf(pips1, count1), centerOf(pips2, count2)) < dieSize * 0.9f)
+  {
+    memcpy(pips1, accepted, sizeof(DieBlob) * acceptedCount);
+    count1 = acceptedCount;
+    count2 = 0;
+  }
+
+  result.die1 = readFace(pips1, count1);
+  result.die2 = readFace(pips2, count2);
   result.valid = result.die1.valid && result.die2.valid;
 
   return result;

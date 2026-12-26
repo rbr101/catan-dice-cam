@@ -87,8 +87,7 @@ After one serial flash, later updates can go over WiFi:
    pio run -e esp32cam_ota -t upload
    ```
 
-Close the live camera view first, since the board can't respond to an update
-while it's streaming. In Battery mode, wake the board with the touch button
+In Battery mode, wake the board with the touch button
 and keep the web page open so it stays awake. An interrupted upload leaves
 the current firmware in place. To change the password, flash over serial.
 
@@ -121,10 +120,11 @@ camera height, tray surface, or lighting setup.
 Everything below lives at `http://catan-dice-eye.local/` (or the setup AP's
 `http://192.168.4.1/`).
 
-- **Show camera** - toggles the live MJPEG stream on/off. Off by default and
-  meant to be turned off again when you're done: continuous streaming
-  competes with the camera/WiFi hardware for bandwidth, which can destabilize
-  reads and the auto-detect watcher if left on indefinitely.
+- **Photo** - the page shows the photo the last reading was based on, whether
+  that was an automatic or a manual read.
+- **Show live camera** - swaps the photo for the live MJPEG stream. Off by
+  default: streaming competes with the camera/WiFi hardware for bandwidth, so
+  turn it off again when you're done aiming or tuning.
 - **Samples** - how many captures a single "Read dice" press (or an
   auto-detected roll) votes across before returning a result (1-15).
 - **Read dice** - triggers a manual read right now, using the current
@@ -132,8 +132,17 @@ Everything below lives at `http://catan-dice-eye.local/` (or the setup AP's
 - **Auto-detect rolls** - toggles the background motion-watcher (see
   [How detection works](#-how-detection-works)) on/off, e.g. to pause it
   while fiddling with the camera or doing a manual test.
-- **Setup** - WiFi setup: shows current connection status, lets you scan for
-  and connect to a network (see [First boot](#first-boot---connecting-it-to-wifi)).
+- **Setup** - board settings and WiFi:
+  - **API endpoint** - see [Reporting results elsewhere](#-reporting-results-elsewhere).
+  - **Auto-detect check interval** - how often the motion-watcher checks the
+    camera. Lower notices a roll sooner but loads the camera and WiFi more.
+  - **LED brightness** - the onboard flash LED's PWM brightness (0-255). The
+    LED is left on continuously (not flashed per-read) so the auto-detect
+    watcher and the actual pip reads always see the same lighting; full
+    brightness this close to a glossy die can overexpose/wash out the
+    contrast, so this is usually turned down rather than left maxed out.
+  - **WiFi** - shows current connection status, lets you scan for and connect
+    to a network (see [First boot](#first-boot---connecting-it-to-wifi)).
 - **Tuning** - live detection/lighting tuning, applied immediately with no
   reflash:
   - **Adaptive offset** - how much darker (or lighter) than its local
@@ -144,19 +153,19 @@ Everything below lives at `http://catan-dice-eye.local/` (or the setup AP's
     window used above. Must stay comfortably smaller than a single die face,
     or the window bleeds past the die's edge into the background and washes
     out the contrast it's trying to measure.
+  - **Min/max pip area** - blobs smaller or larger than this (in pixels) are
+    ignored.
+  - **Die size** - the width of one die in the camera image, in pixels. Used
+    to tell one die from two, so set it again if the camera height changes.
   - **Exposure** - the camera sensor's fixed exposure value (0-1200; exposure
     is deliberately *not* auto/adaptive, so brightness stays consistent
     frame to frame, which the thresholding depends on).
-  - **LED brightness** - the onboard flash LED's PWM brightness (0-255). The
-    LED is left on continuously (not flashed per-read) so the auto-detect
-    watcher and the actual pip reads always see the same lighting; full
-    brightness this close to a glossy die can overexpose/wash out the
-    contrast, so this is usually turned down rather than left maxed out.
-  - **API endpoint** - see [Reporting results elsewhere](#-reporting-results-elsewhere).
 
 The result of a read (manual or automatic) is shown as e.g. `4 + 6 = 10
-(5/5 agreed)`, or `No clear reading (die1: ?, die2: 3, 2 blobs)` if it
-couldn't get a confident result.
+(5/5 agreed)`. If the captures disagree too much it shows `Not sure: 4 + 6
+(only 12/25 agreed, not sent)`, and if the dice can't be read at all, `No clear
+reading (die1: ?, die2: 3, 2 blobs)`. Neither of those is reported to the API
+endpoint.
 
 ---
 
@@ -169,12 +178,13 @@ noted.
 |---|---|
 | `GET /read?samples=<1-15>` | Triggers a voted read right now and returns it. Also updates the shared "latest result" state (see `/latest`). |
 | `GET /latest` | The most recent completed reading (manual or automatic), with an incrementing `seq` - poll this to pick up automatic reads without triggering one yourself. |
+| `GET /photo` | JPEG of the last reading's camera frame; 404 if nothing has been read since boot. |
 | `GET /autodetect?enabled=1\|0` | Enable/disable the background roll-detection watcher. |
-| `GET /tuning?adaptiveOffset=&adaptiveRadius=&exposure=&ledBrightness=&apiEndpoint=` | Get (no args) or set any subset of the tuning values in [Tuning](#tuning-panel) above; persists to flash. |
+| `GET /tuning?adaptiveOffset=&adaptiveRadius=&minBlobArea=&maxBlobArea=&dieSize=&exposure=&ledBrightness=&apiEndpoint=` | Get (no args) or set any subset of the tuning values in [Tuning](#tuning-panel) above; persists to flash. |
 | `GET /wifi/status` | `{connected, ssid, ip, mac, apActive}` |
 | `GET /wifi/scan` | JSON array of `{ssid, rssi, secure}` for nearby networks. |
 | `GET /wifi/connect?ssid=&password=` | Join a network; saves it on success. |
-| `GET /stream` | MJPEG video stream, served on **port 81** (not 80) so it can't block the other endpoints - the web UI's "Show camera" toggle points an `<img>` at `http://<host>:81/stream`. |
+| `GET /stream` | MJPEG video stream, served on **port 81** (not 80) so it can't block the other endpoints - the web UI's "Show live camera" toggle points an `<img>` at `http://<host>:81/stream`. |
 
 `/read`'s (and `/latest`'s) JSON response:
 
@@ -194,7 +204,7 @@ noted.
 
 ## 🔗 Reporting results elsewhere
 
-The **API endpoint** setting (Tuning panel, or `GET /tuning?apiEndpoint=...`)
+The **API endpoint** setting (Setup panel, or `GET /tuning?apiEndpoint=...`)
 is a URL that every *valid* completed reading (manual or automatic) is
 GET-requested against, with the actual dice values substituted in. It
 defaults to:
@@ -240,17 +250,25 @@ parameters, not just smart-catanv2's.
    die - so both dice can be read from a single wide frame rather than
    needing a separate crop per die. The leftmost cluster is reported as
    die1, the rightmost as die2.
-6. **Voting**: a single capture can occasionally misread (a reflection, the
+6. **Plausibility check**: each cluster has to look like one complete die
+   face - 1 to 6 pips, spaced as on one face, and point-symmetric around
+   their center. Pips visible on the side of a die near the edge of the
+   frame are left out. If all pips fit on a single face,
+   only one die is in view and the read is rejected instead of being split
+   into two dice.
+7. **Voting**: a single capture can occasionally misread (a reflection, the
    die still settling, a moment of camera/WiFi contention), so a "read"
-   actually takes several captures and only trusts the `(die1,die2)` pair
-   most of them agree on. If no round is unanimous, it automatically tries
-   a few more rounds before giving up and returning its best attempt.
-7. **Roll detection** (for the automatic mode): a lightweight frame-to-frame
-   difference check runs continuously (roughly 4 times a second, deliberately
+   takes several captures and trusts a round in which they all agree. After
+   five rounds without one, the most common result only counts if at least
+   2/3 of all captures agree on it; otherwise the read is rejected.
+8. **Roll detection** (for the automatic mode): a lightweight frame-to-frame
+   difference check runs continuously (once a second by default, deliberately
    throttled to avoid destabilizing the camera/WiFi radio the same way an
    unthrottled live stream would) - once it sees a burst of change (the dice
    being thrown) followed by a couple of quiet checks in a row (they've
-   settled), it automatically runs a voted read.
+   settled), it automatically runs a voted read. If the dice still lie exactly
+   where they did at the last reported roll (a hand or shadow passed by),
+   it isn't reported again.
 
 All of the pipeline's tunable parameters (adaptive offset/radius, blob area
 range, shape thresholds, exposure, LED brightness) are exposed through the

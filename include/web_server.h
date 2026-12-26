@@ -10,3 +10,7 @@ void webServerSetup();
 // Services the dedicated streaming server - call every loop() iteration,
 // alongside wifiManagerLoop().
 void webServerLoop();
+
+// True while someone is watching the live camera stream - keeps battery mode
+// from falling asleep mid-view.
+bool webStreamActive();
